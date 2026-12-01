@@ -147,6 +147,22 @@ ParseUnicodeEscape ( std::istream & buf, std::string & str )
     return true;
 }
 
+
+/** Increments the parser nesting depth for the lifetime of the guard,
+  * ensuring the depth is restored on every return path.
+ **/
+class DepthGuard {
+  public:
+    explicit DepthGuard ( size_t & depth ) : _depth(depth) { ++_depth; }
+    ~DepthGuard() { --_depth; }
+
+  private:
+    DepthGuard ( const DepthGuard & );
+    DepthGuard& operator= ( const DepthGuard & );
+
+    size_t & _depth;
+};
+
 } // namespace (anonymous)
 
 // ------------------------------------------------------------------------- //
@@ -220,9 +236,11 @@ JsonNumber::toString ( bool asJson ) const
   *  and potentially throw an exception if the string contains
   *  invalid JSON.
  **/
-JSON::JSON ( const std::string & str )
+JSON::JSON ( const std::string & str, size_t maxdepth )
     : _errpos(0),
-      _errlen(TCAJSON_ERRSTRLEN)
+      _errlen(TCAJSON_ERRSTRLEN),
+      _maxdepth(maxdepth),
+      _depth(0)
 {
     if ( ! str.empty() && ! this->parse(str) )
         throw ( std::runtime_error("Error parsing string to json") );
@@ -232,9 +250,11 @@ JSON::JSON ( const std::string & str )
 /**  Constructs a JSON document by parsing the provided input stream.
   *  Throws a runtime_error if the stream does not contain valid JSON.
  **/
-JSON::JSON ( std::istream & buf )
+JSON::JSON ( std::istream & buf, size_t maxdepth )
     : _errpos(0),
-      _errlen(TCAJSON_ERRSTRLEN)
+      _errlen(TCAJSON_ERRSTRLEN),
+      _maxdepth(maxdepth),
+      _depth(0)
 {
     if ( ! this->parse(buf) )
         throw ( std::runtime_error("Error parsing stream to json") );
@@ -247,14 +267,18 @@ JSON::JSON ( std::istream & buf )
 JSON::JSON ( const JsonObject & jobj )
     : _root(jobj),
       _errpos(0),
-      _errlen(TCAJSON_ERRSTRLEN)
+      _errlen(TCAJSON_ERRSTRLEN),
+      _maxdepth(TCAJSON_MAXDEPTH),
+      _depth(0)
 {}
 
 
 /**  The JSON copy constructor */
 JSON::JSON ( const JSON & json )
     : _errpos(0),
-      _errlen(TCAJSON_ERRSTRLEN)
+      _errlen(TCAJSON_ERRSTRLEN),
+      _maxdepth(TCAJSON_MAXDEPTH),
+      _depth(0)
 {
     *this = json;
 }
@@ -271,10 +295,11 @@ JSON&
 JSON::operator= ( const JSON & json )
 {
     if ( this != &json ) {
-        this->_root   = json._root;
-        this->_errpos = json._errpos;
-        this->_errlen = json._errlen;
-        this->_errstr = json._errstr;
+        this->_root     = json._root;
+        this->_errpos   = json._errpos;
+        this->_errlen   = json._errlen;
+        this->_errstr   = json._errstr;
+        this->_maxdepth = json._maxdepth;
     }
 
     return *this;
@@ -440,6 +465,13 @@ JSON::parseObject ( std::istream & buf, JsonObject & obj )
         return false;
     }
 
+    DepthGuard  guard(_depth);
+
+    if ( _depth > _maxdepth ) {
+        this->setError(buf);  // maximum nesting depth exceeded
+        return false;
+    }
+
     SkipSpace(buf);
 
     if ( buf.peek() == TOKEN_OBJECT_END ) {
@@ -494,6 +526,13 @@ JSON::parseArray ( std::istream & buf, JsonArray & ary )
 
     if ( buf.get() != TOKEN_ARRAY_BEGIN ) {
         this->setError(buf);
+        return false;
+    }
+
+    DepthGuard  guard(_depth);
+
+    if ( _depth > _maxdepth ) {
+        this->setError(buf);  // maximum nesting depth exceeded
         return false;
     }
 

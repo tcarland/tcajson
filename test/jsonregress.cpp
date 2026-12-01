@@ -242,6 +242,75 @@ testStrictness()
 }
 
 
+static std::string
+nested ( size_t depth, const std::string & inner = "1" )
+{
+    // root object + (depth - 1) nested arrays
+    std::string  str = "{\"a\":";
+
+    for ( size_t i = 1; i < depth; ++i )
+        str.push_back('[');
+    str.append(inner);
+    for ( size_t i = 1; i < depth; ++i )
+        str.push_back(']');
+    str.push_back('}');
+
+    return str;
+}
+
+
+static void
+testDepthLimit()
+{
+    JSON j;
+
+    CHECK( j.getMaxDepth() == 200 );
+    CHECK( j.parse(nested(200)) );
+    CHECK( ! j.parse(nested(201)) );
+    CHECK( ! j.parse(nested(201, "{}")) );   // object at depth 201
+    CHECK( j.parse(nested(199, "{}")) );     // object at depth 200
+
+    // hostile input fails fast instead of overflowing the stack
+    CHECK( ! j.parse(nested(1000000)) );
+
+    // depth is restored after failures, so the limit stays exact
+    CHECK( j.parse(nested(200)) );
+
+    j.setMaxDepth(3);
+    CHECK( j.getMaxDepth() == 3 );
+    CHECK( j.parse("{\"a\":{\"b\":[1]}}") );
+    CHECK( ! j.parse("{\"a\":{\"b\":[[1]]}}") );
+    CHECK( ! j.parse("{\"a\":[{\"b\":{}}]}") );
+
+    j.setMaxDepth(1);
+    CHECK( j.parse("{\"a\":1}") );
+    CHECK( ! j.parse("{\"a\":[]}") );
+
+    j.setMaxDepth(5000);
+    CHECK( j.parse(nested(5000)) );
+    CHECK( ! j.parse(nested(5001)) );
+
+    JSON  cpy(j);
+    CHECK( cpy.getMaxDepth() == 5000 );
+
+    // constructor limits apply to the initial parse
+    JSON  k("", 2);
+    CHECK( k.getMaxDepth() == 2 );
+
+    bool  thrown = false;
+    try {
+        JSON  m(nested(3), 2);
+    } catch ( std::runtime_error & ) {
+        thrown = true;
+    }
+    CHECK( thrown );
+
+    std::istringstream  strm(nested(3));
+    JSON  n(strm, 3);
+    CHECK( n.json().size() == 1 );
+}
+
+
 static void
 testErrorState()
 {
@@ -268,6 +337,7 @@ int main()
     testUnicodeEscapes();
     testNumbers();
     testStrictness();
+    testDepthLimit();
     testErrorState();
 
     std::cout << "jsonregress: " << (Checks - Failures) << "/" << Checks

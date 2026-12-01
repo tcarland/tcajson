@@ -40,6 +40,13 @@ namespace tcajson {
 #define TCAJSON_VERSION    "v2.7.0"
 #define TCAJSON_ERRSTRLEN   48
 
+/** Default maximum nesting depth of objects and arrays accepted by
+  * the parser. The root object counts as depth 1.
+ **/
+#ifndef TCAJSON_MAXDEPTH
+#define TCAJSON_MAXDEPTH    200
+#endif
+
 
 /* std::ostream support */
 std::ostream& operator<< ( std::ostream & strm, const JsonObject  & obj );
@@ -57,8 +64,10 @@ class JSON {
 
   public:
 
-    JSON  ( const std::string & str = "" ) noexcept(false);
-    JSON  ( std::istream      & buf ) noexcept(false);
+    JSON  ( const std::string & str = "",
+            size_t              maxdepth = TCAJSON_MAXDEPTH ) noexcept(false);
+    JSON  ( std::istream      & buf,
+            size_t              maxdepth = TCAJSON_MAXDEPTH ) noexcept(false);
     JSON  ( const JsonObject  & jobj );
     JSON  ( const JSON        & json );
 
@@ -77,6 +86,14 @@ class JSON {
 
     size_t       getErrorPos() const;
     std::string  getErrorStr() const;
+
+    /** Sets the maximum nesting depth of objects and arrays accepted
+      * when parsing, where the root object is depth 1. Documents that
+      * exceed the limit fail to parse. This bounds parser recursion
+      * (and stack usage) for untrusted input.
+     **/
+    void         setMaxDepth ( size_t depth ) { this->_maxdepth = depth; }
+    size_t       getMaxDepth() const          { return this->_maxdepth; }
 
   public:
 
@@ -122,6 +139,8 @@ class JSON {
     std::ios::pos_type  _errpos;
     std::ios::pos_type  _errlen;
     std::string         _errstr;
+    size_t              _maxdepth;
+    size_t              _depth;
 };
 
 } // namespace
