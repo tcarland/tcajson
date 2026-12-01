@@ -49,8 +49,8 @@ libtcajson.so.2.7.0: $(OBJS)
 	@echo
 
 .PHONY: test
-test:
-	( cd test; make all )
+test: arlib
+	( cd test; $(MAKE) test )
 	@echo
 
 documentation:
