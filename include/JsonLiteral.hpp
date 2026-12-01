@@ -24,6 +24,7 @@
 #ifndef _TCAJSON_JSONLITERAL_HPP_
 #define _TCAJSON_JSONLITERAL_HPP_
 
+#include <locale>
 #include <sstream>
 
 #include "JsonType.hpp"
@@ -78,9 +79,12 @@ class JsonLiteral : public JsonType {
     const T& value() const { return this->_value; }
 
 
-    virtual std::string toString ( bool asJson = true ) const
+    virtual std::string toString ( bool /* asJson */ = true ) const
     {
         std::stringstream jstr;
+
+        // JSON output must not depend on the global locale
+        jstr.imbue(std::locale::classic());
 
         switch ( this->getType() ) {
             case JSON_NULL:
@@ -240,7 +244,7 @@ class JsonBoolean : public JsonLiteral<bool> {
 
     virtual JsonType*  clone() const { return new JsonBoolean(*this); }
 
-    virtual std::string toString ( bool asJson = true ) const
+    virtual std::string toString ( bool /* asJson */ = true ) const
     {
         std::string val = "false";
         if ( this->value() )

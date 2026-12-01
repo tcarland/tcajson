@@ -25,6 +25,7 @@
 
 #include <charconv>
 #include <cmath>
+#include <locale>
 #include <stdexcept>
 
 #include "JSON.h"
@@ -216,7 +217,7 @@ operator<< ( std::ostream & strm, const JsonString & str )
   * Infinity, so non-finite values are written as null.
  **/
 std::string
-JsonNumber::toString ( bool asJson ) const
+JsonNumber::toString ( bool /* asJson */ ) const
 {
     char    nstr[32];
     double  val = this->value();
@@ -237,7 +238,8 @@ JsonNumber::toString ( bool asJson ) const
   *  invalid JSON.
  **/
 JSON::JSON ( const std::string & str, size_t maxdepth )
-    : _errpos(0),
+    : _roottype(JSON_OBJECT),
+      _errpos(0),
       _errlen(TCAJSON_ERRSTRLEN),
       _maxdepth(maxdepth),
       _depth(0)
@@ -251,7 +253,8 @@ JSON::JSON ( const std::string & str, size_t maxdepth )
   *  Throws a runtime_error if the stream does not contain valid JSON.
  **/
 JSON::JSON ( std::istream & buf, size_t maxdepth )
-    : _errpos(0),
+    : _roottype(JSON_OBJECT),
+      _errpos(0),
       _errlen(TCAJSON_ERRSTRLEN),
       _maxdepth(maxdepth),
       _depth(0)
@@ -266,6 +269,20 @@ JSON::JSON ( std::istream & buf, size_t maxdepth )
  **/
 JSON::JSON ( const JsonObject & jobj )
     : _root(jobj),
+      _roottype(JSON_OBJECT),
+      _errpos(0),
+      _errlen(TCAJSON_ERRSTRLEN),
+      _maxdepth(TCAJSON_MAXDEPTH),
+      _depth(0)
+{}
+
+
+/** Construct a new JSON Document using the provided JsonArray
+  * as the root JsonArray.
+ **/
+JSON::JSON ( const JsonArray & jary )
+    : _rootary(jary),
+      _roottype(JSON_ARRAY),
       _errpos(0),
       _errlen(TCAJSON_ERRSTRLEN),
       _maxdepth(TCAJSON_MAXDEPTH),
@@ -275,7 +292,8 @@ JSON::JSON ( const JsonObject & jobj )
 
 /**  The JSON copy constructor */
 JSON::JSON ( const JSON & json )
-    : _errpos(0),
+    : _roottype(JSON_OBJECT),
+      _errpos(0),
       _errlen(TCAJSON_ERRSTRLEN),
       _maxdepth(TCAJSON_MAXDEPTH),
       _depth(0)
@@ -296,6 +314,8 @@ JSON::operator= ( const JSON & json )
 {
     if ( this != &json ) {
         this->_root     = json._root;
+        this->_rootary  = json._rootary;
+        this->_roottype = json._roottype;
         this->_errpos   = json._errpos;
         this->_errlen   = json._errlen;
         this->_errstr   = json._errstr;
@@ -307,77 +327,121 @@ JSON::operator= ( const JSON & json )
 
 // ------------------------------------------------------------------------- //
 
-/** Erases the current JSON document, clearing this object */
+/** Erases the current JSON document, clearing this object and
+  * resetting the root type to JSON_OBJECT.
+ **/
 void
 JSON::clear()
 {
     this->_root.clear();
+    this->_rootary.clear();
+    this->_roottype = JSON_OBJECT;
 }
 
 
+/** Returns true if the root object (or array) has no items */
 bool
 JSON::empty() const
 {
+    if ( _roottype == JSON_ARRAY )
+        return _rootary.empty();
     return _root.empty();
 }
 
 // ------------------------------------------------------------------------- //
 
-/** Parses the given string as the root JsonObject. Returns a
-  * boolean indicating whether the parsing of the string was
-  * successful. The root JsonObject representing the document
-  * can be retrieved via the getJSON() method.
-  * Set clear to false to not clear the root JsonObject and
-  * essentially add the provided json string to the current
-  * object. Duplicate keys are treated as a parse error.
+/** Parses the given string as a JSON document. Returns a boolean
+  * indicating whether the parsing of the string was successful.
+  * The string must contain exactly one object or array, optionally
+  * surrounded by whitespace and preceded by a UTF-8 byte order mark.
+  * The root type is given by getRootType() and the document can be
+  * retrieved via getJSON() or getArray().
+  * Set clear to false to not clear the current document and
+  * essentially add the provided json string to it. Merging requires
+  * the same root type. Duplicate keys are treated as a parse error.
  **/
 bool
 JSON::parse ( const std::string & str, bool clear )
 {
-    std::string::size_type  indx;
+    std::istringstream  buf(str);
 
-    this->resetError();
-
-    indx = str.find_first_of(TOKEN_OBJECT_BEGIN);
-
-    if ( indx == std::string::npos )
+    if ( ! this->parseDocument(buf, clear) )
         return false;
 
-    std::istringstream sstr(str.substr(indx));
-    std::istream       buf(sstr.rdbuf());
+    SkipSpace(buf);
 
-    if ( clear )
-        _root.clear();
+    if ( buf.peek() != JSON_EOF ) {
+        this->setError(buf);  // trailing characters
+        return false;
+    }
 
-    if ( this->parseObject(buf, _root) )
-        return true;
-
-    // report the error position relative to the provided string
-    _errpos += static_cast<std::streamoff>(indx);
-
-    return false;
+    return true;
 }
 
-/** Parses the given input stream as the root JsonObject. Returns a
-  * boolean indicating whether the parsing of the stream was
-  * successful. The root JsonObject representing the document can be
-  * retrieved via the getJSON() method.
-  * Set clear to false to not clear the root JsonObject and
-  * essentially add the provided json stream to the current
-  * object. Duplicate keys are treated as a parse error.
+/** Parses a single JSON document from the given input stream. Returns
+  * a boolean indicating whether the parsing was successful. Leading
+  * whitespace (and a UTF-8 byte order mark) is skipped, and the stream
+  * is left positioned immediately after the document, allowing
+  * consecutive documents to be read from the same stream.
+  * Set clear to false to not clear the current document and
+  * essentially add the provided json stream to it. Merging requires
+  * the same root type. Duplicate keys are treated as a parse error.
  **/
 bool
 JSON::parse ( std::istream & buf, bool clear )
 {
+    return this->parseDocument(buf, clear);
+}
+
+
+/** Internal method for parsing a document root of either an object
+  * or an array from the input stream.
+ **/
+bool
+JSON::parseDocument ( std::istream & buf, bool clear )
+{
     std::istream::int_type  c;
+    json_t                  t;
 
     this->resetError();
 
-    while ( (c = buf.peek()) != JSON_EOF && c != TOKEN_OBJECT_BEGIN )
-        buf.get();
-
     if ( clear )
-        _root.clear();
+        this->clear();
+
+    // skip an optional UTF-8 byte order mark
+    if ( buf.peek() == 0xEF )
+    {
+        buf.get();
+        if ( buf.get() != 0xBB || buf.get() != 0xBF ) {
+            this->setError(buf);
+            return false;
+        }
+    }
+
+    SkipSpace(buf);
+    c = buf.peek();
+
+    if ( c == TOKEN_OBJECT_BEGIN ) {
+        t = JSON_OBJECT;
+    } else if ( c == TOKEN_ARRAY_BEGIN ) {
+        t = JSON_ARRAY;
+    } else {
+        this->setError(buf);
+        return false;
+    }
+
+    if ( t != _roottype )
+    {
+        if ( ! this->empty() ) {
+            this->setError(buf);  // cannot merge an object and an array
+            return false;
+        }
+        this->clear();
+        _roottype = t;
+    }
+
+    if ( t == JSON_ARRAY )
+        return this->parseArray(buf, _rootary);
 
     return this->parseObject(buf, _root);
 }
@@ -566,7 +630,9 @@ JSON::parseArray ( std::istream & buf, JsonArray & ary )
 }
 
 
-/** Private method for parsing a JSON String type */
+/** Private method for parsing a JSON String type. Unescaped control
+  * characters (U+0000 through U+001F) are rejected per RFC 4627.
+ **/
 bool
 JSON::parseString ( std::istream & buf, JsonString & str )
 {
@@ -585,6 +651,12 @@ JSON::parseString ( std::istream & buf, JsonString & str )
         if ( c == TOKEN_STRING_SEPARATOR ) {
             str = JsonString(sstr, JSON_STRING);
             return true;
+        }
+
+        // RFC 4627: control characters must be escaped within strings
+        if ( c < 0x20 ) {
+            this->setError(buf);
+            return false;
         }
 
         if ( c != '\\' ) {
@@ -682,7 +754,19 @@ JSON::parseNumber ( std::istream & buf, JsonNumber & num )
             numstr.push_back(static_cast<char>(buf.get()));
     }
 
-    num = JsonNumber(JSON::FromString<double>(numstr), JSON_NUMBER);
+    // convert with the classic locale, independent of the global locale
+    std::istringstream  nstrm(numstr);
+    double              val = 0.0;
+
+    nstrm.imbue(std::locale::classic());
+    nstrm >> val;
+
+    if ( nstrm.fail() || ! std::isfinite(val) ) {
+        this->setError(buf);  // out of range for a double
+        return false;
+    }
+
+    num = JsonNumber(val, JSON_NUMBER);
 
     return true;
 }
@@ -821,11 +905,14 @@ JSON::ParseValueType ( std::istream & buf )
 
 /** Sets the error string, recording the position within the stream
   * where the parse error occurred along with the surrounding text.
+  * The stream position and state flags are restored afterwards, so
+  * the caller's stream is left at the point of the error.
  **/
 void
 JSON::setError ( std::istream & buf )
 {
-    const std::streamoff    back = 5;
+    const std::streamoff    back  = 5;
+    std::ios::iostate       state = buf.rdstate();
     std::ios::pos_type      pos, start;
     std::istream::int_type  c;
     std::streamoff          len;
@@ -837,8 +924,10 @@ JSON::setError ( std::istream & buf )
     buf.clear();
     pos = buf.tellg();
 
-    if ( pos == std::ios::pos_type(-1) )  // non-seekable stream
+    if ( pos == std::ios::pos_type(-1) ) {  // non-seekable stream
+        buf.setstate(state);
         return;
+    }
 
     _errpos = pos;
     start   = ( pos < std::ios::pos_type(back) ) ? std::ios::pos_type(0) : pos - back;
@@ -851,6 +940,8 @@ JSON::setError ( std::istream & buf )
         _errstr.push_back(static_cast<char>(c));
 
     buf.clear();
+    buf.seekg(pos);
+    buf.setstate(state);
 }
 
 
@@ -901,8 +992,11 @@ JSON::TypeToString ( json_t t )
             name.assign("JSON String");
             break;
         case JSON_BOOLEAN:
+            name.assign("JSON Boolean");
+            break;
         case JSON_NULL:
-            name.assign("JSON Literal");
+            name.assign("JSON Null");
+            break;
         default:
             break;
     }

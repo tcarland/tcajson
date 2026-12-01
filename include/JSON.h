@@ -58,7 +58,9 @@ std::ostream& operator<< ( std::ostream & strm, const JsonString  & str );
 
 
 /** The JSON class is the primary interface for parsing JSON documents
-  * into JsonItems via strings or streams.
+  * into JsonItems via strings or streams. Per RFC 4627, a document is
+  * either an object or an array. getRootType() reports which was
+  * parsed, with the result available via getJSON() or getArray().
  **/
 class JSON {
 
@@ -69,6 +71,7 @@ class JSON {
     JSON  ( std::istream      & buf,
             size_t              maxdepth = TCAJSON_MAXDEPTH ) noexcept(false);
     JSON  ( const JsonObject  & jobj );
+    JSON  ( const JsonArray   & jary );
     JSON  ( const JSON        & json );
 
     ~JSON();
@@ -83,6 +86,12 @@ class JSON {
     /** Return the underlying JsonObject for this document */
     JsonObject&  getJSON() { return this->_root; }
     JsonObject&  json()    { return this->getJSON(); }
+
+    /** Return the underlying JsonArray for a document with an array root */
+    JsonArray&   getArray() { return this->_rootary; }
+
+    /** Returns the root type of the document, JSON_OBJECT or JSON_ARRAY */
+    json_t       getRootType() const { return this->_roottype; }
 
     size_t       getErrorPos() const;
     std::string  getErrorStr() const;
@@ -116,7 +125,8 @@ class JSON {
 
   private:
 
-    JsonType*  parseValue ( std::istream & buf );
+    bool       parseDocument ( std::istream & buf, bool clear );
+    JsonType*  parseValue    ( std::istream & buf );
 
     bool   parseString    ( std::istream & buf, JsonString  & str );
     bool   parseArray     ( std::istream & buf, JsonArray   & ary );
@@ -136,6 +146,8 @@ class JSON {
   private:
 
     JsonObject          _root;
+    JsonArray           _rootary;
+    json_t              _roottype;
     std::ios::pos_type  _errpos;
     std::ios::pos_type  _errlen;
     std::string         _errstr;

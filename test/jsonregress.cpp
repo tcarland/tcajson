@@ -8,6 +8,7 @@
 #include <sstream>
 #include <fstream>
 #include <stdexcept>
+#include <locale>
 
 #include "JSON.h"
 using namespace tcajson;
@@ -187,6 +188,41 @@ testUnicodeEscapes()
 
 
 static void
+testControlChars()
+{
+    JSON j;
+
+    // raw control characters (U+0000 - U+001F) are rejected in values
+    CHECK( ! parses("{\"a\":\"x\ty\"}") );
+    CHECK( ! parses("{\"a\":\"x\ny\"}") );
+    CHECK( ! parses("{\"a\":\"x\ry\"}") );
+    CHECK( ! parses("{\"a\":\"x\x01y\"}") );
+    CHECK( ! parses("{\"a\":\"x\x1fy\"}") );
+    CHECK( ! parses(std::string("{\"a\":\"x\0y\"}", 11)) );
+
+    // ... and in keys
+    CHECK( ! parses("{\"k\tey\":1}") );
+
+    // escaped forms are accepted and decoded
+    CHECK( j.parse("{\"a\":\"x\\ty\\n\\u0001\\u0000z\"}") );
+    CHECK( static_cast<JsonString*>(j.json()["a"])->value()
+           == std::string("x\ty\n\x01\0z", 7) );
+
+    // DEL (0x7f), UTF-8 bytes and whitespace outside strings are fine
+    CHECK( parses("{\"a\":\"x\x7fy\"}") );
+    CHECK( parses("{\"a\":\"\xc3\xa9\xe2\x82\xac\"}") );
+    CHECK( parses("{\n\t\"a\" :\r\n \"b\"\n}") );
+
+    // serialized control characters round-trip through escaping
+    JsonObject  obj;
+    obj.insert("c", new JsonString(std::string("\x01\x1f\t\0", 4)));
+    CHECK( j.parse(obj.toString()) );
+    CHECK( static_cast<JsonString*>(j.json()["c"])->value()
+           == std::string("\x01\x1f\t\0", 4) );
+}
+
+
+static void
 testNumbers()
 {
     CHECK( JsonNumber(1234567.0).toString() == "1234567" );
@@ -312,11 +348,226 @@ testDepthLimit()
 
 
 static void
+testDocumentRoot()
+{
+    JSON j;
+
+    CHECK( j.getRootType() == JSON_OBJECT );
+    CHECK( j.empty() );
+
+    // RFC 4627: a document may be an object or an array
+    CHECK( j.parse(" [1, \"two\", {\"three\":3}, [4]] ") );
+    CHECK( j.getRootType() == JSON_ARRAY );
+    CHECK( j.getArray().size() == 4 );
+    CHECK( j.json().empty() );
+    CHECK( ! j.empty() );
+    CHECK( j.getArray().toString() == "[ 1, \"two\", { \"three\" : 3 }, [ 4 ] ]" );
+
+    CHECK( j.parse("[]") );
+    CHECK( j.getRootType() == JSON_ARRAY );
+    CHECK( j.empty() );
+
+    // parsing an object resets the root type and drops the array
+    CHECK( j.parse("[1]") );
+    CHECK( j.parse("{\"a\":1}") );
+    CHECK( j.getRootType() == JSON_OBJECT );
+    CHECK( j.getArray().empty() );
+    CHECK( j.json().size() == 1 );
+
+    // merging requires the same (or an empty) root
+    CHECK( ! j.parse("[2]", false) );
+    CHECK( j.parse("{\"b\":2}", false) );
+    CHECK( j.json().size() == 2 );
+
+    CHECK( j.parse("[1]") );
+    CHECK( j.parse("[2, 3]", false) );
+    CHECK( j.getArray().size() == 3 );
+    CHECK( ! j.parse("{\"a\":1}", false) );
+
+    j.clear();
+    CHECK( j.getRootType() == JSON_OBJECT );
+    CHECK( j.parse("[1]", false) );               // empty root may change type
+    CHECK( j.getRootType() == JSON_ARRAY );
+
+    // scalars are not valid RFC 4627 documents
+    CHECK( ! parses("1") );
+    CHECK( ! parses("\"str\"") );
+    CHECK( ! parses("true") );
+    CHECK( ! parses("null") );
+    CHECK( ! parses("") );
+    CHECK( ! parses("   ") );
+
+    // array root constructor, copies and depth accounting
+    JsonArray  ary;
+    ary.insert(new JsonInteger(7));
+    JSON  ja(ary);
+    CHECK( ja.getRootType() == JSON_ARRAY );
+    JSON  jb(ja);
+    CHECK( jb.getRootType() == JSON_ARRAY );
+    CHECK( jb.getArray().toString() == "[ 7 ]" );
+
+    std::istringstream  strm("[1, 2]");
+    JSON  jc(strm);
+    CHECK( jc.getRootType() == JSON_ARRAY );
+
+    j.setMaxDepth(1);
+    CHECK( j.parse("[1]") );
+    CHECK( ! j.parse("[[1]]") );
+}
+
+
+static void
+testSurroundingText()
+{
+    JSON j;
+
+    // strings must contain only the document and whitespace
+    CHECK( parses(" \r\n\t{\"a\":1} \n") );
+    CHECK( ! parses("{\"a\":1} xyz") );
+    CHECK( ! parses("{\"a\":1}}") );
+    CHECK( ! parses("{\"a\":1}{\"b\":2}") );
+    CHECK( ! parses("xx{\"a\":1}") );
+    CHECK( ! parses("// c\n{\"a\":1}") );
+
+    CHECK( ! j.parse("{\"a\":1} xyz") );
+    CHECK( j.getErrorPos() == 8 );
+
+    // a leading UTF-8 byte order mark is accepted
+    CHECK( parses("\xEF\xBB\xBF{\"a\":1}") );
+    CHECK( parses("\xEF\xBB\xBF [1]") );
+    CHECK( ! parses("\xEF\xBB{\"a\":1}") );
+
+    // streams read one document at a time, leaving the remainder
+    std::istringstream  strm("{\"a\":1}\n[2]  {\"c\":3}");
+
+    CHECK( j.parse(strm) );
+    CHECK( j.getRootType() == JSON_OBJECT && j.json().exists("a") );
+    CHECK( j.parse(strm) );
+    CHECK( j.getRootType() == JSON_ARRAY && j.getArray().size() == 1 );
+    CHECK( j.parse(strm) );
+    CHECK( j.json().exists("c") );
+    CHECK( ! j.parse(strm) );                     // end of stream
+
+    std::istringstream  junk("junk {\"a\":1}");
+    CHECK( ! j.parse(junk) );
+}
+
+
+/** numpunct facet using a comma decimal point and digit grouping */
+class CommaPunct : public std::numpunct<char> {
+  protected:
+    virtual char        do_decimal_point() const { return ','; }
+    virtual char        do_thousands_sep() const { return '.'; }
+    virtual std::string do_grouping()      const { return "\3"; }
+};
+
+
+static void
+testNumberRange()
+{
+    JSON j;
+
+    CHECK( ! parses("{\"a\":1e400}") );
+    CHECK( ! parses("{\"a\":-1e400}") );
+    CHECK( ! parses("[1e309]") );
+    CHECK( j.parse("{\"a\":1e-400}") );         // underflow is not an error
+    CHECK( static_cast<JsonNumber*>(j.json()["a"])->value() == 0.0 );
+    CHECK( j.parse("{\"a\":1.7976931348623157e308}") );
+
+    // parsing and output are independent of the global locale
+    std::locale  prev = std::locale::global(std::locale(std::locale::classic(),
+                                                        new CommaPunct()));
+
+    CHECK( j.parse("{\"a\":1.5,\"b\":1234567}") );
+    CHECK( static_cast<JsonNumber*>(j.json()["a"])->value() == 1.5 );
+    CHECK( j.json().toString() == "{ \"a\" : 1.5, \"b\" : 1234567 }" );
+    CHECK( JsonInteger(1234567).toString() == "1234567" );
+    CHECK( JsonLong(-9876543210L).toString() == "-9876543210" );
+
+    std::locale::global(prev);
+}
+
+
+static void
+testInsertOwnership()
+{
+    Tracked::Live = 0;
+    {
+        JsonObject  obj;
+        Tracked   * t = new Tracked();
+        bool        thrown = false;
+
+        obj.insert("x", t);
+        CHECK( Tracked::Live == 1 );
+
+        // duplicate key: the new item is deleted, not leaked
+        try {
+            obj.insert("x", new Tracked());
+        } catch ( std::runtime_error & ) {
+            thrown = true;
+        }
+        CHECK( thrown );
+        CHECK( Tracked::Live == 1 );
+
+        // re-inserting the stored value must not delete it
+        thrown = false;
+        try {
+            obj.insert("x", t);
+        } catch ( std::runtime_error & ) {
+            thrown = true;
+        }
+        CHECK( thrown );
+        CHECK( Tracked::Live == 1 );
+        CHECK( obj["x"] == t );
+    }
+    CHECK( Tracked::Live == 0 );
+}
+
+
+static void
+testStreamState()
+{
+    JSON j;
+
+    // on error the stream is left at the error position
+    std::istringstream  bad("{\"a\":@} rest");
+    CHECK( ! j.parse(bad) );
+    CHECK( j.getErrorPos() == 5 );
+    CHECK( bad.good() );
+    CHECK( bad.tellg() == std::streampos(5) );
+
+    // and with its state flags intact
+    std::istringstream  trunc("{\"a\":1");
+    CHECK( ! j.parse(trunc) );
+    CHECK( trunc.eof() );
+
+    // on success the stream is positioned after the document
+    std::istringstream  good("{\"a\":1}xyz");
+    CHECK( j.parse(good) );
+    std::string  rest;
+    good >> rest;
+    CHECK( rest == "xyz" );
+}
+
+
+static void
+testTypeNames()
+{
+    CHECK( JSON::TypeToString(JSON_OBJECT)  == "JSON Object" );
+    CHECK( JSON::TypeToString(JSON_ARRAY)   == "JSON Array" );
+    CHECK( JSON::TypeToString(JSON_NUMBER)  == "JSON Number" );
+    CHECK( JSON::TypeToString(JSON_STRING)  == "JSON String" );
+    CHECK( JSON::TypeToString(JSON_BOOLEAN) == "JSON Boolean" );
+    CHECK( JSON::TypeToString(JSON_NULL)    == "JSON Null" );
+}
+
+
+static void
 testErrorState()
 {
     JSON j;
 
-    CHECK( ! j.parse("xx{\"a\":@}") );
+    CHECK( ! j.parse("  {\"a\":@}") );
     CHECK( j.getErrorPos() == 7 );
     CHECK( ! j.getErrorStr().empty() );
 
@@ -335,9 +586,16 @@ int main()
     testOwnership();
     testEscaping();
     testUnicodeEscapes();
+    testControlChars();
     testNumbers();
     testStrictness();
     testDepthLimit();
+    testDocumentRoot();
+    testSurroundingText();
+    testNumberRange();
+    testInsertOwnership();
+    testStreamState();
+    testTypeNames();
     testErrorState();
 
     std::cout << "jsonregress: " << (Checks - Failures) << "/" << Checks

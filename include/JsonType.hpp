@@ -68,7 +68,7 @@ class JsonType {
     virtual JsonType*   clone() const { return new JsonType(*this); }
 
 
-    virtual std::string toString ( bool asJson = true ) const
+    virtual std::string toString ( bool /* asJson */ = true ) const
     {
         if ( _type == JSON_NULL )
             return std::string("null");

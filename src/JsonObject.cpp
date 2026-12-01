@@ -106,13 +106,22 @@ JsonObject::operator[] ( const std::string & key ) const
 
 // ------------------------------------------------------------------------- //
 
+/** Inserts the item with the given key. The object always takes
+  * ownership of the item: if the key already exists, the item is
+  * deleted (unless it is the value already stored for that key)
+  * and a runtime_error is thrown.
+ **/
 JsonObject::pairI
 JsonObject::insert ( const std::string & key, JsonType * item )
 {
     JsonObject::iterator iter;
 
     if ( (iter = this->find(key)) != _items.end() )
+    {
+        if ( item != iter->second )
+            delete item;
         throw ( std::runtime_error("JsonObject::insert() Item already exists: " + key ) );
+    }
 
     return _items.insert(JsonItems::value_type(key, item));
 }
@@ -202,7 +211,7 @@ JsonObject::clear()
 
 /** Converts the JsonObject to a readable string */
 std::string
-JsonObject::toString ( bool asJson ) const
+JsonObject::toString ( bool /* asJson */ ) const
 {
     JsonObject::const_iterator jIter;
     std::stringstream jstr;

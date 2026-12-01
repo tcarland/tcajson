@@ -160,7 +160,7 @@ JsonArray::clear()
 
 /** Converts the JsonArray to a proper JSON formatted string */
 std::string
-JsonArray::toString ( bool asJson ) const
+JsonArray::toString ( bool /* asJson */ ) const
 {
     JsonArray::const_iterator jIter;
     std::stringstream  jstr;

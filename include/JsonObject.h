@@ -60,6 +60,7 @@ class JsonObject : public JsonType {
     JsonType*       operator[] ( const std::string & key );
     const JsonType* operator[] ( const std::string & key ) const;
 
+    /* insert() takes ownership of item, deleting it if the key exists */
     pairI           insert ( const std::string & key, JsonType * item )
                       noexcept(false);
 

@@ -25,7 +25,7 @@ If not, see <http://www.gnu.org/licenses/>.
 # Overview
 
 The **tcajson** library is a C++ library implementation of the JSON
-standard, [RFC 4627](www.ietf.org/rfc/rfc4627.txt).
+standard, [RFC 4627](https://www.ietf.org/rfc/rfc4627.txt).
 
 JSON or *JavaScript Object Notation*, is a text format for serializing
 structured data. More information about JSON can be found at www.json.org.
@@ -73,7 +73,7 @@ git clone https://github.com/tcarland/tcamake.git
 ## Examples
 ```cpp
 #include <string>
-#include <iostreamd>
+#include <iostream>
 
 #include <JSON.h>
 using namespace tcajson;
@@ -85,25 +85,25 @@ int main() {
     jobj.insert("servers", new JsonArray());
     jobj.insert("clients", new JsonArray());
 
-    ary = (JsonArray*) jobj["servers"];
-    ary->insert(new JsonString("localhost:8082"));
-    ary->insert(new JsonString("www:8088"));
+    jary = (JsonArray*) jobj["servers"];
+    jary->insert(new JsonString("localhost:8082"));
+    jary->insert(new JsonString("www:8088"));
 
-    ary = (JsonArray*) jobj["clients"];
-    ary->insert(new JsonString("192.168.1.2"));
-    ary->insert(new JsonString("192.168.1.3"));
-    ary->insert(new JsonString("192.168.1.4"));
+    jary = (JsonArray*) jobj["clients"];
+    jary->insert(new JsonString("192.168.1.2"));
+    jary->insert(new JsonString("192.168.1.3"));
+    jary->insert(new JsonString("192.168.1.4"));
 
-    jobj.insert("timeout", new JsonNumber(120);
-    jobj.insert("contact", new JsonString("admin@domain.com");
+    jobj.insert("timeout", new JsonNumber(120));
+    jobj.insert("contact", new JsonString("admin@domain.com"));
 
-    std::cout << "Resulting Object: " << std::endl << jobj << std::endl;
+    std::cout << jobj << std::endl;
 
     return 0;
 }
 ```
 
-The this would create the following JSON
+This would create the following JSON
 ```sh
 make test
 ./test/jsoncreate
