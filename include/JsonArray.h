@@ -48,6 +48,8 @@ class JsonArray : public JsonType {
     JsonArray ( const JsonArray & ary );
     virtual ~JsonArray();
 
+    virtual JsonType* clone() const;
+
     JsonArray&      operator=  ( const JsonArray & ary );
     JsonType*       operator[] ( size_type index );
     const JsonType* operator[] ( size_type index ) const;
@@ -60,7 +62,7 @@ class JsonArray : public JsonType {
 
     iterator        insert ( JsonType * item );
     iterator        insert ( JsonType * item, iterator at );
-    iterator        erase  ( iterator at );
+    iterator        erase  ( iterator at );  // deletes the erased item
 
     size_t          size()  const { return _items.size(); }
     bool            empty() const { return _items.empty(); }

@@ -10,8 +10,8 @@ LFLAGS=		-L../lib
 LIBS=		-ltcajson
 CXXFLAGS=	-std=c++11
 
-BIN=		jsontest jsoncreate
-OBJS=		jsontest.o jsoncreate.o
+BIN=		jsontest jsoncreate jsonregress
+OBJS=		jsontest.o jsoncreate.o jsonregress.o
 
 ALL_OBJS=	$(OBJS) 
 ALL_BINS=	$(BIN)
@@ -24,13 +24,17 @@ endif
 include $(TCAMAKE_HOME)/tcamake_include
 
 
-all: jsontest jsoncreate
+all: jsontest jsoncreate jsonregress
 
 jsontest: jsontest.o
 	$(make-cxxbin-rule)
 	@echo
 
 jsoncreate: jsoncreate.o
+	$(make-cxxbin-rule)
+	@echo
+
+jsonregress: jsonregress.o
 	$(make-cxxbin-rule)
 	@echo
 

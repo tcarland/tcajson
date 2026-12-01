@@ -37,7 +37,7 @@
 namespace tcajson {
 
 
-#define TCAJSON_VERSION    "v2.6.1"
+#define TCAJSON_VERSION    "v2.7.0"
 #define TCAJSON_ERRSTRLEN   48
 
 
@@ -58,7 +58,7 @@ class JSON {
   public:
 
     JSON  ( const std::string & str = "" ) noexcept(false);
-    JSON  ( std::istream      & buf );
+    JSON  ( std::istream      & buf ) noexcept(false);
     JSON  ( const JsonObject  & jobj );
     JSON  ( const JSON        & json );
 
@@ -99,6 +99,8 @@ class JSON {
 
   private:
 
+    JsonType*  parseValue ( std::istream & buf );
+
     bool   parseString    ( std::istream & buf, JsonString  & str );
     bool   parseArray     ( std::istream & buf, JsonArray   & ary );
     bool   parseObject    ( std::istream & buf, JsonObject  & obj );
@@ -107,9 +109,9 @@ class JSON {
     bool   parseLiteral   ( std::istream & buf, JsonType    & item );
 
     bool   parseAssign    ( std::istream & buf );
-    bool   parseSeparator ( std::istream & buf );
 
     void   setError       ( std::istream & buf );
+    void   resetError();
 
     static
     json_t ParseValueType ( std::istream & buf );

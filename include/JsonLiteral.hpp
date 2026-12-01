@@ -47,7 +47,14 @@ class JsonLiteral : public JsonType {
           _value(val)
     {}
 
+    JsonLiteral ( const JsonLiteral<T> & val )
+        : JsonType(val),
+          _value(val._value)
+    {}
+
     virtual ~JsonLiteral() {}
+
+    virtual JsonType*  clone() const { return new JsonLiteral<T>(*this); }
 
 
     JsonLiteral<T>&  operator=  ( const JsonLiteral<T> & val )
@@ -109,19 +116,75 @@ class JsonString : public JsonLiteral<std::string> {
 
     virtual ~JsonString() {}
 
+    virtual JsonType*  clone() const { return new JsonString(*this); }
+
+    /** Returns the string value. When 'asJson' is true, the value is
+      * escaped and quoted as a valid JSON string.
+     **/
     virtual std::string  toString ( bool asJson = false ) const
     {
-        std::stringstream jstr;
+        if ( ! asJson )
+            return this->value();
 
-        if ( asJson )
-            jstr << TOKEN_STRING_SEPARATOR;
+        std::string  jstr(1, TOKEN_STRING_SEPARATOR);
+        jstr.append(JsonString::Escape(this->value()));
+        jstr.push_back(TOKEN_STRING_SEPARATOR);
 
-        jstr << this->value();
+        return jstr;
+    }
 
-        if ( asJson )
-            jstr << TOKEN_STRING_SEPARATOR;
+    /** Escapes the provided string per RFC 4627 (quotation mark, reverse
+      * solidus and control characters). The result is not quoted.
+     **/
+    static std::string  Escape ( const std::string & str )
+    {
+        static const char hex[] = "0123456789abcdef";
 
-        return jstr.str();
+        std::string  estr;
+        std::string::const_iterator  sIter;
+
+        estr.reserve(str.size());
+
+        for ( sIter = str.begin(); sIter != str.end(); ++sIter )
+        {
+            unsigned char c = static_cast<unsigned char>(*sIter);
+
+            switch ( c )
+            {
+                case '"':
+                    estr.append("\\\"");
+                    break;
+                case '\\':
+                    estr.append("\\\\");
+                    break;
+                case '\b':
+                    estr.append("\\b");
+                    break;
+                case '\f':
+                    estr.append("\\f");
+                    break;
+                case '\n':
+                    estr.append("\\n");
+                    break;
+                case '\r':
+                    estr.append("\\r");
+                    break;
+                case '\t':
+                    estr.append("\\t");
+                    break;
+                default:
+                    if ( c < 0x20 ) {
+                        estr.append("\\u00");
+                        estr.push_back(hex[c >> 4]);
+                        estr.push_back(hex[c & 0x0F]);
+                    } else {
+                        estr.push_back(static_cast<char>(c));
+                    }
+                    break;
+            }
+        }
+
+        return estr;
     }
 };
 
@@ -136,6 +199,13 @@ class JsonNumber : public JsonLiteral<double> {
         : JsonLiteral<double>(val, t)
     {}
     virtual ~JsonNumber() {}
+
+    virtual JsonType*    clone() const { return new JsonNumber(*this); }
+
+    /** Returns the shortest representation that round-trips to
+      * the same double. Non-finite values are written as null.
+     **/
+    virtual std::string  toString ( bool asJson = true ) const;
 };
 
 
@@ -145,6 +215,8 @@ class JsonInteger : public JsonLiteral<int> {
         : JsonLiteral<int>(val, t)
     {}
     virtual ~JsonInteger() {}
+
+    virtual JsonType*  clone() const { return new JsonInteger(*this); }
 };
 
 
@@ -154,6 +226,8 @@ class JsonLong : public JsonLiteral<long> {
         : JsonLiteral<long>(val, t)
     {}
     virtual ~JsonLong() {}
+
+    virtual JsonType*  clone() const { return new JsonLong(*this); }
 };
 
 
@@ -163,6 +237,8 @@ class JsonBoolean : public JsonLiteral<bool> {
         : JsonLiteral<bool>(val, t)
     {}
     virtual ~JsonBoolean() {}
+
+    virtual JsonType*  clone() const { return new JsonBoolean(*this); }
 
     virtual std::string toString ( bool asJson = true ) const
     {
