@@ -62,8 +62,13 @@ class JsonType {
     json_t   getType()      const { return this->_type; }
     json_t   getValueType() const { return this->getType(); }
 
+    /** Returns a new heap-allocated deep copy of this item of the same
+      * concrete type. The caller owns the returned object.
+     **/
+    virtual JsonType*   clone() const { return new JsonType(*this); }
 
-    virtual std::string toString ( bool asJson = true ) const
+
+    virtual std::string toString ( bool /* asJson */ = true ) const
     {
         if ( _type == JSON_NULL )
             return std::string("null");

@@ -52,45 +52,32 @@ JsonObject::~JsonObject()
     this->clear();
 }
 
+/** Returns a deep copy of this JsonObject */
+JsonType*
+JsonObject::clone() const
+{
+    return new JsonObject(*this);
+}
+
 // ------------------------------------------------------------------------- //
 
-/** JsonObject assignment operator */
+/** JsonObject assignment operator. Performs a deep copy of all
+  * items, releasing any items currently held by this object.
+ **/
 JsonObject&
 JsonObject::operator= ( const JsonObject & obj )
 {
     if ( this == &obj )
         return *this;
 
-    this->_items.clear();
+    this->clear();
     this->_type  = obj._type;
 
     JsonObject::const_iterator jIter;
     for ( jIter = obj.begin(); jIter != obj.end(); ++jIter )
     {
-        json_t  t = jIter->second->getType();
-
-        switch ( t ) {
-            case JSON_OBJECT:
-                this->insert(jIter->first, new JsonObject(*((JsonObject*)jIter->second)));
-                break;
-            case JSON_ARRAY:
-                this->insert(jIter->first, new JsonArray(*((JsonArray*)jIter->second)));
-                break;
-            case JSON_NUMBER:
-                this->insert(jIter->first, new JsonNumber(*((JsonNumber*)jIter->second)));
-                break;
-            case JSON_STRING:
-                this->insert(jIter->first, new JsonString(*((JsonString*)jIter->second)));
-                break;
-            case JSON_BOOLEAN:
-                this->insert(jIter->first, new JsonBoolean(*((JsonBoolean*)jIter->second)));
-                break;
-            case JSON_NULL:
-                this->insert(jIter->first, new JsonType(JSON_NULL));
-                break;
-            default:
-                break;
-        }
+        JsonType * item = (jIter->second) ? jIter->second->clone() : nullptr;
+        _items.insert(JsonItems::value_type(jIter->first, item));
     }
 
     return *this;
@@ -119,13 +106,22 @@ JsonObject::operator[] ( const std::string & key ) const
 
 // ------------------------------------------------------------------------- //
 
+/** Inserts the item with the given key. The object always takes
+  * ownership of the item: if the key already exists, the item is
+  * deleted (unless it is the value already stored for that key)
+  * and a runtime_error is thrown.
+ **/
 JsonObject::pairI
 JsonObject::insert ( const std::string & key, JsonType * item )
 {
     JsonObject::iterator iter;
 
     if ( (iter = this->find(key)) != _items.end() )
+    {
+        if ( item != iter->second )
+            delete item;
         throw ( std::runtime_error("JsonObject::insert() Item already exists: " + key ) );
+    }
 
     return _items.insert(JsonItems::value_type(key, item));
 }
@@ -159,7 +155,14 @@ JsonObject::erase ( JsonObject::iterator first, JsonObject::iterator last )
 JsonObject::size_type
 JsonObject::erase ( const std::string & key )
 {
-    return _items.erase(key);
+    JsonObject::iterator iter = this->find(key);
+
+    if ( iter == _items.end() )
+        return 0;
+
+    this->erase(iter);
+
+    return 1;
 }
 
 // ------------------------------------------------------------------------- //
@@ -208,7 +211,7 @@ JsonObject::clear()
 
 /** Converts the JsonObject to a readable string */
 std::string
-JsonObject::toString ( bool asJson ) const
+JsonObject::toString ( bool /* asJson */ ) const
 {
     JsonObject::const_iterator jIter;
     std::stringstream jstr;
@@ -221,7 +224,7 @@ JsonObject::toString ( bool asJson ) const
         const std::string & key  = jIter->first;
         const JsonType    * item = jIter->second;
 
-        jstr << TOKEN_STRING_SEPARATOR << key << TOKEN_STRING_SEPARATOR
+        jstr << TOKEN_STRING_SEPARATOR << JsonString::Escape(key) << TOKEN_STRING_SEPARATOR
              << TOKEN_WS << TOKEN_NAME_SEPARATOR << TOKEN_WS
              << JSON::ToString(item);
         if ( i < this->size() )

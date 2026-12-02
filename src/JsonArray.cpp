@@ -51,46 +51,30 @@ JsonArray::~JsonArray()
     this->clear();
 }
 
+/** Returns a deep copy of this JsonArray */
+JsonType*
+JsonArray::clone() const
+{
+    return new JsonArray(*this);
+}
+
 // ------------------------------------------------------------------------- //
 
-/** Assignment operator for a JsonArray. */
+/** Assignment operator for a JsonArray. Performs a deep copy of
+  * all items, releasing any items currently held by this array.
+ **/
 JsonArray&
 JsonArray::operator= ( const JsonArray & ary )
 {
     if ( this == &ary )
         return *this;
 
-    this->_items.clear();
+    this->clear();
     this->_type  = ary._type;
 
     JsonArray::const_iterator  jIter;
     for ( jIter = ary.begin(); jIter != ary.end(); ++jIter )
-    {
-        json_t  t = (*jIter)->getType();
-
-        switch ( t ) {
-            case JSON_OBJECT:
-                this->insert(new JsonObject(*(JsonObject*)*jIter));
-                break;
-            case JSON_ARRAY:
-                this->insert(new JsonArray(*(JsonArray*)*jIter));
-                break;
-            case JSON_NUMBER:
-                this->insert(new JsonNumber(*(JsonNumber*)*jIter));
-                break;
-            case JSON_STRING:
-                this->insert(new JsonString(*(JsonString*)*jIter));
-                break;
-            case JSON_BOOLEAN:
-                this->insert(new JsonBoolean(*(JsonBoolean*)*jIter));
-                break;
-            case JSON_NULL:
-                this->insert(new JsonType(JSON_NULL));
-                break;
-            default:
-                break;
-        }
-    }
+        this->insert((*jIter) ? (*jIter)->clone() : nullptr);
 
     return *this;
 }
@@ -129,10 +113,14 @@ JsonArray::insert ( JsonType * item, JsonArray::iterator at )
 
 // ------------------------------------------------------------------------- //
 
-/** Erases the JsonType at the given iterator position */
+/** Erases and deletes the JsonType at the given iterator position */
 JsonArray::iterator
 JsonArray::erase ( JsonArray::iterator at )
 {
+    if ( at == _items.end() )
+        return _items.end();
+    if ( *at )
+        delete *at;
     return _items.erase(at);
 }
 
@@ -172,7 +160,7 @@ JsonArray::clear()
 
 /** Converts the JsonArray to a proper JSON formatted string */
 std::string
-JsonArray::toString ( bool asJson ) const
+JsonArray::toString ( bool /* asJson */ ) const
 {
     JsonArray::const_iterator jIter;
     std::stringstream  jstr;

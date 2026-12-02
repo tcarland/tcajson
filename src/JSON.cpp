@@ -23,13 +23,148 @@
 **/
 #define _TCAJSON_JSON_CPP_
 
-#include <set>
+#include <charconv>
+#include <cmath>
+#include <locale>
 #include <stdexcept>
 
 #include "JSON.h"
 
 
 namespace tcajson {
+
+// ------------------------------------------------------------------------- //
+// Internal helpers
+
+namespace {
+
+const std::istream::int_type  JSON_EOF = std::istream::traits_type::eof();
+
+
+/** JSON insignificant whitespace per RFC 4627. Takes the int_type
+  * returned by get()/peek() so EOF and high-bit chars are safe.
+ **/
+inline bool
+IsSpace ( std::istream::int_type c )
+{
+    return ( c == ' ' || c == '\t' || c == '\n' || c == '\r' );
+}
+
+inline bool
+IsDigit ( std::istream::int_type c )
+{
+    return ( c >= '0' && c <= '9' );
+}
+
+inline bool
+IsAlpha ( std::istream::int_type c )
+{
+    return ( (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') );
+}
+
+inline void
+SkipSpace ( std::istream & buf )
+{
+    while ( IsSpace(buf.peek()) )
+        buf.get();
+}
+
+
+/** Reads exactly four hex digits from the stream into 'cp'. */
+bool
+ReadHex4 ( std::istream & buf, unsigned int & cp )
+{
+    cp = 0;
+
+    for ( int i = 0; i < 4; ++i )
+    {
+        std::istream::int_type c = buf.get();
+
+        cp <<= 4;
+
+        if ( c >= '0' && c <= '9' )
+            cp |= static_cast<unsigned int>(c - '0');
+        else if ( c >= 'a' && c <= 'f' )
+            cp |= static_cast<unsigned int>(c - 'a' + 10);
+        else if ( c >= 'A' && c <= 'F' )
+            cp |= static_cast<unsigned int>(c - 'A' + 10);
+        else
+            return false;
+    }
+
+    return true;
+}
+
+
+/** Appends the given unicode code point to 'str' as UTF-8. */
+void
+AppendUtf8 ( std::string & str, unsigned int cp )
+{
+    if ( cp < 0x80 ) {
+        str.push_back(static_cast<char>(cp));
+    } else if ( cp < 0x800 ) {
+        str.push_back(static_cast<char>(0xC0 | (cp >> 6)));
+        str.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+    } else if ( cp < 0x10000 ) {
+        str.push_back(static_cast<char>(0xE0 | (cp >> 12)));
+        str.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+        str.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+    } else {
+        str.push_back(static_cast<char>(0xF0 | (cp >> 18)));
+        str.push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3F)));
+        str.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+        str.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+    }
+}
+
+
+/** Parses the remainder of a '\uXXXX' escape (the '\u' has already
+  * been consumed), including UTF-16 surrogate pairs, and appends
+  * the result to 'str' as UTF-8. Unpaired surrogates are rejected.
+ **/
+bool
+ParseUnicodeEscape ( std::istream & buf, std::string & str )
+{
+    unsigned int  cp, lo;
+
+    if ( ! ReadHex4(buf, cp) )
+        return false;
+
+    if ( cp >= 0xD800 && cp <= 0xDBFF )
+    {
+        if ( buf.get() != '\\' || buf.get() != 'u' )
+            return false;
+        if ( ! ReadHex4(buf, lo) || lo < 0xDC00 || lo > 0xDFFF )
+            return false;
+        cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+    }
+    else if ( cp >= 0xDC00 && cp <= 0xDFFF )
+    {
+        return false;
+    }
+
+    AppendUtf8(str, cp);
+
+    return true;
+}
+
+
+/** Increments the parser nesting depth for the lifetime of the guard,
+  * ensuring the depth is restored on every return path.
+ **/
+class DepthGuard {
+  public:
+    explicit DepthGuard ( size_t & depth ) : _depth(depth) { ++_depth; }
+    ~DepthGuard() { --_depth; }
+
+  private:
+    DepthGuard ( const DepthGuard & );
+    DepthGuard& operator= ( const DepthGuard & );
+
+    size_t & _depth;
+};
+
+} // namespace (anonymous)
 
 // ------------------------------------------------------------------------- //
 
@@ -77,17 +212,55 @@ operator<< ( std::ostream & strm, const JsonString & str )
 
 // ------------------------------------------------------------------------- //
 
+/** Converts the number to the shortest string that round-trips to
+  * the same double value. JSON has no representation for NaN or
+  * Infinity, so non-finite values are written as null.
+ **/
+std::string
+JsonNumber::toString ( bool /* asJson */ ) const
+{
+    char    nstr[32];
+    double  val = this->value();
+
+    if ( this->getType() == JSON_NULL || ! std::isfinite(val) )
+        return std::string("null");
+
+    std::to_chars_result res = std::to_chars(nstr, nstr + sizeof(nstr), val);
+
+    return std::string(nstr, res.ptr);
+}
+
+// ------------------------------------------------------------------------- //
+
 /**  Constructor for the JSON parser class. If a non-empty string
   *  is provided, the constructor will attempt to parse the string
   *  and potentially throw an exception if the string contains
   *  invalid JSON.
  **/
-JSON::JSON ( const std::string & str )
-    : _errpos(0),
-      _errlen(TCAJSON_ERRSTRLEN)
+JSON::JSON ( const std::string & str, size_t maxdepth )
+    : _roottype(JSON_OBJECT),
+      _errpos(0),
+      _errlen(TCAJSON_ERRSTRLEN),
+      _maxdepth(maxdepth),
+      _depth(0)
 {
     if ( ! str.empty() && ! this->parse(str) )
         throw ( std::runtime_error("Error parsing string to json") );
+}
+
+
+/**  Constructs a JSON document by parsing the provided input stream.
+  *  Throws a runtime_error if the stream does not contain valid JSON.
+ **/
+JSON::JSON ( std::istream & buf, size_t maxdepth )
+    : _roottype(JSON_OBJECT),
+      _errpos(0),
+      _errlen(TCAJSON_ERRSTRLEN),
+      _maxdepth(maxdepth),
+      _depth(0)
+{
+    if ( ! this->parse(buf) )
+        throw ( std::runtime_error("Error parsing stream to json") );
 }
 
 
@@ -96,15 +269,34 @@ JSON::JSON ( const std::string & str )
  **/
 JSON::JSON ( const JsonObject & jobj )
     : _root(jobj),
+      _roottype(JSON_OBJECT),
       _errpos(0),
-      _errlen(TCAJSON_ERRSTRLEN)
+      _errlen(TCAJSON_ERRSTRLEN),
+      _maxdepth(TCAJSON_MAXDEPTH),
+      _depth(0)
+{}
+
+
+/** Construct a new JSON Document using the provided JsonArray
+  * as the root JsonArray.
+ **/
+JSON::JSON ( const JsonArray & jary )
+    : _rootary(jary),
+      _roottype(JSON_ARRAY),
+      _errpos(0),
+      _errlen(TCAJSON_ERRSTRLEN),
+      _maxdepth(TCAJSON_MAXDEPTH),
+      _depth(0)
 {}
 
 
 /**  The JSON copy constructor */
 JSON::JSON ( const JSON & json )
-    : _errpos(0),
-      _errlen(TCAJSON_ERRSTRLEN)
+    : _roottype(JSON_OBJECT),
+      _errpos(0),
+      _errlen(TCAJSON_ERRSTRLEN),
+      _maxdepth(TCAJSON_MAXDEPTH),
+      _depth(0)
 {
     *this = json;
 }
@@ -121,11 +313,13 @@ JSON&
 JSON::operator= ( const JSON & json )
 {
     if ( this != &json ) {
-        this->_root.clear();
-        this->_root   = json._root;
-        this->_errpos = json._errpos;
-        this->_errlen = json._errlen;
-        this->_errstr = json._errstr;
+        this->_root     = json._root;
+        this->_rootary  = json._rootary;
+        this->_roottype = json._roottype;
+        this->_errpos   = json._errpos;
+        this->_errlen   = json._errlen;
+        this->_errstr   = json._errstr;
+        this->_maxdepth = json._maxdepth;
     }
 
     return *this;
@@ -133,73 +327,189 @@ JSON::operator= ( const JSON & json )
 
 // ------------------------------------------------------------------------- //
 
-/** Erases the current JSON document, clearing this object */
+/** Erases the current JSON document, clearing this object and
+  * resetting the root type to JSON_OBJECT.
+ **/
 void
 JSON::clear()
 {
     this->_root.clear();
+    this->_rootary.clear();
+    this->_roottype = JSON_OBJECT;
 }
 
 
+/** Returns true if the root object (or array) has no items */
 bool
 JSON::empty() const
 {
+    if ( _roottype == JSON_ARRAY )
+        return _rootary.empty();
     return _root.empty();
 }
 
 // ------------------------------------------------------------------------- //
 
-/** Parses the given string as the root JsonObject. Returns a
-  * boolean indicating whether the parsing of the string was
-  * successful. The root JsonObject representing the document
-  * can be retrieved via the getJSON() method.
-  * Set clear to false to not clear the root JsonObject and
-  * essentially add the provided json string to the current
-  * object.
+/** Parses the given string as a JSON document. Returns a boolean
+  * indicating whether the parsing of the string was successful.
+  * The string must contain exactly one object or array, optionally
+  * surrounded by whitespace and preceded by a UTF-8 byte order mark.
+  * The root type is given by getRootType() and the document can be
+  * retrieved via getJSON() or getArray().
+  * Set clear to false to not clear the current document and
+  * essentially add the provided json string to it. Merging requires
+  * the same root type. Duplicate keys are treated as a parse error.
  **/
 bool
 JSON::parse ( const std::string & str, bool clear )
 {
-    std::string::size_type  indx;
-    bool  p = false;
+    std::istringstream  buf(str);
 
-    indx = str.find_first_of(TOKEN_OBJECT_BEGIN);
+    if ( ! this->parseDocument(buf, clear) )
+        return false;
 
-    if ( indx == std::string::npos )
-        return p;
+    SkipSpace(buf);
 
-    std::istringstream sstr(str.substr(indx));
-    std::istream       buf(sstr.rdbuf());
+    if ( buf.peek() != JSON_EOF ) {
+        this->setError(buf);  // trailing characters
+        return false;
+    }
 
-    if ( clear )
-        _root.clear();
-
-    return this->parseObject(buf, _root);
+    return true;
 }
 
-/** Parses the given input stream as the root JsonObject. Returns a
-  * boolean indicating whether the parsing of the stream was
-  * successful. The root JsonObject representing the document can be
-  * retrieved via the getJSON() method.
-  * Set clear to false to not clear the root JsonObject and
-  * essentially add the provided json stream to the current
-  * object.
+/** Parses a single JSON document from the given input stream. Returns
+  * a boolean indicating whether the parsing was successful. Leading
+  * whitespace (and a UTF-8 byte order mark) is skipped, and the stream
+  * is left positioned immediately after the document, allowing
+  * consecutive documents to be read from the same stream.
+  * Set clear to false to not clear the current document and
+  * essentially add the provided json stream to it. Merging requires
+  * the same root type. Duplicate keys are treated as a parse error.
  **/
 bool
 JSON::parse ( std::istream & buf, bool clear )
 {
-    char c;
+    return this->parseDocument(buf, clear);
+}
 
-    while ( !buf.eof() && (c = buf.peek()) != TOKEN_OBJECT_BEGIN )
-        buf.get();
+
+/** Internal method for parsing a document root of either an object
+  * or an array from the input stream.
+ **/
+bool
+JSON::parseDocument ( std::istream & buf, bool clear )
+{
+    std::istream::int_type  c;
+    json_t                  t;
+
+    this->resetError();
 
     if ( clear )
-        _root.clear();
+        this->clear();
+
+    // skip an optional UTF-8 byte order mark
+    if ( buf.peek() == 0xEF )
+    {
+        buf.get();
+        if ( buf.get() != 0xBB || buf.get() != 0xBF ) {
+            this->setError(buf);
+            return false;
+        }
+    }
+
+    SkipSpace(buf);
+    c = buf.peek();
+
+    if ( c == TOKEN_OBJECT_BEGIN ) {
+        t = JSON_OBJECT;
+    } else if ( c == TOKEN_ARRAY_BEGIN ) {
+        t = JSON_ARRAY;
+    } else {
+        this->setError(buf);
+        return false;
+    }
+
+    if ( t != _roottype )
+    {
+        if ( ! this->empty() ) {
+            this->setError(buf);  // cannot merge an object and an array
+            return false;
+        }
+        this->clear();
+        _roottype = t;
+    }
+
+    if ( t == JSON_ARRAY )
+        return this->parseArray(buf, _rootary);
 
     return this->parseObject(buf, _root);
 }
 
 // ------------------------------------------------------------------------- //
+
+/** Internal method for parsing the next JSON value from the input
+  * stream. Returns a new heap-allocated item owned by the caller,
+  * or nullptr on a parse error.
+ **/
+JsonType*
+JSON::parseValue ( std::istream & buf )
+{
+    JsonType * item = nullptr;
+    bool       p    = false;
+
+    switch ( JSON::ParseValueType(buf) )
+    {
+        case JSON_OBJECT:
+        {
+            JsonObject * obj = new JsonObject();
+            item = obj;
+            p    = this->parseObject(buf, *obj);
+            break;
+        }
+        case JSON_ARRAY:
+        {
+            JsonArray * ary = new JsonArray();
+            item = ary;
+            p    = this->parseArray(buf, *ary);
+            break;
+        }
+        case JSON_NUMBER:
+        {
+            JsonNumber * num = new JsonNumber();
+            item = num;
+            p    = this->parseNumber(buf, *num);
+            break;
+        }
+        case JSON_STRING:
+        {
+            JsonString * str = new JsonString();
+            item = str;
+            p    = this->parseString(buf, *str);
+            break;
+        }
+        case JSON_BOOLEAN:
+        {
+            JsonBoolean * b = new JsonBoolean();
+            item = b;
+            p    = this->parseBoolean(buf, *b);
+            break;
+        }
+        case JSON_NULL:
+        default:
+            item = new JsonType(JSON_NULL);
+            p    = this->parseLiteral(buf, *item);
+            break;
+    }
+
+    if ( ! p ) {
+        delete item;
+        return nullptr;
+    }
+
+    return item;
+}
+
 
 /** Internal method for parsing the input stream for a JsonObject.
   * This method is used to recursively parse any and all objects
@@ -208,103 +518,62 @@ JSON::parse ( std::istream & buf, bool clear )
 bool
 JSON::parseObject ( std::istream & buf, JsonObject & obj )
 {
-    bool p = true;
-    char c = buf.get();
+    JsonString              jkey;
+    JsonType              * item = nullptr;
+    std::istream::int_type  c;
 
-    if ( c != TOKEN_OBJECT_BEGIN )
+    SkipSpace(buf);
+
+    if ( buf.get() != TOKEN_OBJECT_BEGIN ) {
+        this->setError(buf);
         return false;
-
-    JsonObject     jobj;
-    JsonArray      jary;
-    JsonNumber     jnum;
-    JsonBoolean    jbool;
-    JsonType       jnul(JSON_NULL);
-    JsonString     jstr, jval;
-    JsonValueType  t;
-    std::string    key;
-
-    while ( ! buf.eof() )
-    {
-        c = buf.peek();
-
-        if ( ::isspace(c) ) {
-            buf.get();
-            continue;
-        }
-        if ( c == TOKEN_OBJECT_END ) {
-            buf.get();
-            break;
-        }
-
-        // key
-        if ( key.empty() ) {
-            p = false;
-            if ( ! this->parseString(buf, jstr) )
-                break;
-            key.assign(jstr.value());
-            if ( ! this->parseAssign(buf) )
-                break;
-            continue;
-        }
-
-        // val
-        t = JSON::ParseValueType(buf);
-
-        switch ( t )
-        {
-            case JSON_OBJECT:
-                if ( this->parseObject(buf, jobj) ) {
-                    obj.insert(key, new JsonObject(jobj));
-                    key.clear();
-                    jobj.clear();
-                    p = true;
-                }
-                break;
-            case JSON_ARRAY:
-                if ( this->parseArray(buf, jary) ) {
-                    obj.insert(key, new JsonArray(jary));
-                    key.clear();
-                    jary.clear();
-                    p = true;
-                }
-                break;
-            case JSON_NUMBER:
-                if ( this->parseNumber(buf, jnum) ) {
-                    obj.insert(key, new JsonNumber(jnum));
-                    key.clear();
-                    p = true;
-                }
-                break;
-            case JSON_STRING:
-                if ( this->parseString(buf, jval) ) {
-                    obj.insert(key, new JsonString(jval));
-                    key.clear();
-                    p = true;
-                }
-                break;
-            case JSON_BOOLEAN:
-                if ( this->parseBoolean(buf, jbool) ) {
-                    obj.insert(key, new JsonBoolean(jbool));
-                    key.clear();
-                    p = true;
-                }
-                break;
-            case JSON_NULL:
-                if ( this->parseLiteral(buf, jnul) ) {
-                    obj.insert(key, new JsonType(jnul));
-                    key.clear();
-                    p = true;
-                }
-                break;
-            default:
-                return false;
-        }
-
-        if ( ! p || ! this->parseSeparator(buf) )
-            return false;
     }
 
-    return p;
+    DepthGuard  guard(_depth);
+
+    if ( _depth > _maxdepth ) {
+        this->setError(buf);  // maximum nesting depth exceeded
+        return false;
+    }
+
+    SkipSpace(buf);
+
+    if ( buf.peek() == TOKEN_OBJECT_END ) {
+        buf.get();
+        return true;
+    }
+
+    while ( true )
+    {
+        if ( ! this->parseString(buf, jkey) )
+            return false;
+
+        if ( obj.exists(jkey.value()) ) {
+            this->setError(buf);  // duplicate key
+            return false;
+        }
+
+        if ( ! this->parseAssign(buf) )
+            return false;
+
+        if ( (item = this->parseValue(buf)) == nullptr )
+            return false;
+
+        obj.insert(jkey.value(), item);
+
+        SkipSpace(buf);
+        c = buf.get();
+
+        if ( c == TOKEN_OBJECT_END )
+            break;
+
+        if ( c != TOKEN_VALUE_SEPARATOR ) {
+            this->setError(buf);
+            return false;
+        }
+    }
+
+    return true;
 }
 
 
@@ -314,192 +583,190 @@ JSON::parseObject ( std::istream & buf, JsonObject & obj )
 bool
 JSON::parseArray ( std::istream & buf, JsonArray & ary )
 {
-    bool p = true;
-    char c = buf.get();
+    JsonType              * item = nullptr;
+    std::istream::int_type  c;
 
-    if ( c != TOKEN_ARRAY_BEGIN )
-        return false;
+    SkipSpace(buf);
 
-    JsonArray     jary;
-    JsonObject    jobj;
-    JsonNumber    jnum;
-    JsonBoolean   jbool;
-    JsonString    jstr;
-    JsonType      jnul(JSON_NULL);
-    JsonValueType t;
-
-    while ( ! buf.eof() )
-    {
-        c = buf.peek();
-
-        if ( ::isspace(c) ) {
-            buf.get();
-            continue;
-        }
-
-        if ( c == TOKEN_ARRAY_END ) {
-            buf.get();
-            break;
-        }
-
-        p = false;
-        t = JSON::ParseValueType(buf);
-
-        switch ( t )
-        {
-            case JSON_OBJECT:
-                if ( this->parseObject(buf, jobj) ) {
-                    ary.insert(new JsonObject(jobj));
-                    jobj.clear();
-                    p = true;
-                }
-                break;
-            case JSON_ARRAY:
-                if ( this->parseArray(buf, jary) ) {
-                    ary.insert(new JsonArray(jary));
-                    jary.clear();
-                    p = true;
-                }
-                break;
-            case JSON_NUMBER:
-                if ( this->parseNumber(buf, jnum) ) {
-                    ary.insert(new JsonNumber(jnum));
-                    p = true;
-                }
-                break;
-            case JSON_STRING:
-                if ( this->parseString(buf, jstr) ) {
-                    ary.insert(new JsonString(jstr));
-                    p = true;
-                }
-                break;
-            case JSON_BOOLEAN:
-                if ( this->parseBoolean(buf, jbool) ) {
-                    ary.insert(new JsonBoolean(jbool));
-                    p = true;
-                }
-                break;
-            case JSON_NULL:
-                if ( this->parseLiteral(buf, jnul) ) {
-                    ary.insert(new JsonType(jnul));
-                    p = true;
-                }
-                break;
-            default:
-                this->setError(buf);
-                return false;
-        }
-
-        if ( ! p || ! this->parseSeparator(buf) )
-            return false;
-    }
-
-    return true;
-}
-
-
-/** Private method for parsing a JSON String type */
-bool
-JSON::parseString ( std::istream & buf, JsonString & str )
-{
-    bool start = false;
-    bool stop  = false;
-    char c;
-
-    std::string sstr;
-
-    while ( ! buf.eof() && ::isspace(buf.peek()) )
-        buf.get();
-
-    while ( ! buf.eof() && ! stop )
-    {
-        c = buf.get();
-
-        if ( c == TOKEN_STRING_SEPARATOR ) {
-            if ( start ) {
-                stop = true;
-            } else {
-                start = true;
-                c = buf.get();
-                if ( c == TOKEN_STRING_SEPARATOR )
-                    stop = true;  // empty string
-            }
-        }
-
-        if ( ! start && ! stop ) {
-            this->setError(buf);
-            return false;
-        }
-
-        if ( stop )
-            break;
-
-        if ( c == '\\' )
-        {
-            c = buf.get();
-            switch ( c )
-            {
-                case '"':
-                case '/':
-                case '\\':
-                    sstr.push_back(c);
-                    break;
-                case 'b':
-                    sstr.push_back('\b');
-                    break;
-                case 'f':
-                    sstr.push_back('\f');
-                    break;
-                case 'n':
-                    sstr.push_back('\n');
-                    break;
-                case 'r':
-                    sstr.push_back('\r');
-                    break;
-                case 't':
-                    sstr.push_back('\t');
-                    break;
-                default:   // error
-                    this->setError(buf);
-                    return false;
-                    break;
-            }
-        }
-        else
-        {
-            sstr.push_back(c);
-        }
-    }
-
-    str = JsonString(sstr, JSON_STRING);
-
-    return true;
-}
-
-
-/** Priavate method for parsing a JSON Number type */
-bool
-JSON::parseNumber ( std::istream & buf, JsonNumber & num )
-{
-    const char nums[] = "-+.eE0123456789";
-    std::set<char> numset;
-    std::string    numstr;
-
-    for ( size_t i = 0; i < sizeof(nums); ++i )
-        numset.insert(nums[i]);
-
-    while ( ! buf.eof() && ::isspace(buf.peek()) )
-        buf.get();
-
-    while ( ! buf.eof() && numset.find(buf.peek()) != numset.end() )
-        numstr.push_back(buf.get());
-
-    if ( numstr.empty() ) {
+    if ( buf.get() != TOKEN_ARRAY_BEGIN ) {
         this->setError(buf);
         return false;
     }
 
-    num = JsonNumber(JSON::FromString<double>(numstr), JSON_NUMBER);
+    DepthGuard  guard(_depth);
+
+    if ( _depth > _maxdepth ) {
+        this->setError(buf);  // maximum nesting depth exceeded
+        return false;
+    }
+
+    SkipSpace(buf);
+
+    if ( buf.peek() == TOKEN_ARRAY_END ) {
+        buf.get();
+        return true;
+    }
+
+    while ( true )
+    {
+        if ( (item = this->parseValue(buf)) == nullptr )
+            return false;
+
+        ary.insert(item);
+
+        SkipSpace(buf);
+        c = buf.get();
+
+        if ( c == TOKEN_ARRAY_END )
+            break;
+
+        if ( c != TOKEN_VALUE_SEPARATOR ) {
+            this->setError(buf);
+            return false;
+        }
+    }
+
+    return true;
+}
+
+
+/** Private method for parsing a JSON String type. Unescaped control
+  * characters (U+0000 through U+001F) are rejected per RFC 4627.
+ **/
+bool
+JSON::parseString ( std::istream & buf, JsonString & str )
+{
+    std::istream::int_type  c;
+    std::string             sstr;
+
+    SkipSpace(buf);
+
+    if ( buf.get() != TOKEN_STRING_SEPARATOR ) {
+        this->setError(buf);
+        return false;
+    }
+
+    while ( (c = buf.get()) != JSON_EOF )
+    {
+        if ( c == TOKEN_STRING_SEPARATOR ) {
+            str = JsonString(sstr, JSON_STRING);
+            return true;
+        }
+
+        // RFC 4627: control characters must be escaped within strings
+        if ( c < 0x20 ) {
+            this->setError(buf);
+            return false;
+        }
+
+        if ( c != '\\' ) {
+            sstr.push_back(static_cast<char>(c));
+            continue;
+        }
+
+        c = buf.get();
+
+        switch ( c )
+        {
+            case '"':
+            case '/':
+            case '\\':
+                sstr.push_back(static_cast<char>(c));
+                break;
+            case 'b':
+                sstr.push_back('\b');
+                break;
+            case 'f':
+                sstr.push_back('\f');
+                break;
+            case 'n':
+                sstr.push_back('\n');
+                break;
+            case 'r':
+                sstr.push_back('\r');
+                break;
+            case 't':
+                sstr.push_back('\t');
+                break;
+            case 'u':
+                if ( ! ParseUnicodeEscape(buf, sstr) ) {
+                    this->setError(buf);
+                    return false;
+                }
+                break;
+            default:   // invalid escape
+                this->setError(buf);
+                return false;
+        }
+    }
+
+    // unterminated string
+    this->setError(buf);
+
+    return false;
+}
+
+
+/** Private method for parsing a JSON Number type per the RFC 4627
+  * grammar: -? ( 0 | [1-9][0-9]* ) ( . [0-9]+ )? ( [eE] [+-]? [0-9]+ )?
+ **/
+bool
+JSON::parseNumber ( std::istream & buf, JsonNumber & num )
+{
+    std::string  numstr;
+
+    SkipSpace(buf);
+
+    if ( buf.peek() == '-' )
+        numstr.push_back(static_cast<char>(buf.get()));
+
+    if ( buf.peek() == '0' ) {
+        numstr.push_back(static_cast<char>(buf.get()));
+    } else if ( IsDigit(buf.peek()) ) {
+        while ( IsDigit(buf.peek()) )
+            numstr.push_back(static_cast<char>(buf.get()));
+    } else {
+        this->setError(buf);
+        return false;
+    }
+
+    if ( buf.peek() == '.' )
+    {
+        numstr.push_back(static_cast<char>(buf.get()));
+        if ( ! IsDigit(buf.peek()) ) {
+            this->setError(buf);
+            return false;
+        }
+        while ( IsDigit(buf.peek()) )
+            numstr.push_back(static_cast<char>(buf.get()));
+    }
+
+    if ( buf.peek() == 'e' || buf.peek() == 'E' )
+    {
+        numstr.push_back(static_cast<char>(buf.get()));
+        if ( buf.peek() == '+' || buf.peek() == '-' )
+            numstr.push_back(static_cast<char>(buf.get()));
+        if ( ! IsDigit(buf.peek()) ) {
+            this->setError(buf);
+            return false;
+        }
+        while ( IsDigit(buf.peek()) )
+            numstr.push_back(static_cast<char>(buf.get()));
+    }
+
+    // convert with the classic locale, independent of the global locale
+    std::istringstream  nstrm(numstr);
+    double              val = 0.0;
+
+    nstrm.imbue(std::locale::classic());
+    nstrm >> val;
+
+    if ( nstrm.fail() || ! std::isfinite(val) ) {
+        this->setError(buf);  // out of range for a double
+        return false;
+    }
+
+    num = JsonNumber(val, JSON_NUMBER);
 
     return true;
 }
@@ -509,19 +776,12 @@ JSON::parseNumber ( std::istream & buf, JsonNumber & num )
 bool
 JSON::parseBoolean ( std::istream & buf, JsonBoolean & b )
 {
-    std::string token;
-    char  c;
+    std::string  token;
 
-    while ( ! buf.eof() && ::isspace(buf.peek()) )
-        buf.get();
+    SkipSpace(buf);
 
-    while ( ! buf.eof() && ! this->IsSeparator(buf) )
-    {
-        c = buf.get();
-        if ( ::isspace(c) )
-            continue;
-        token.push_back(c);
-    }
+    while ( IsAlpha(buf.peek()) )
+        token.push_back(static_cast<char>(buf.get()));
 
     if ( token.compare("true") == 0 ) {
         b = JsonBoolean(true, JSON_BOOLEAN);
@@ -543,19 +803,12 @@ JSON::parseBoolean ( std::istream & buf, JsonBoolean & b )
 bool
 JSON::parseLiteral ( std::istream & buf, JsonType & item )
 {
-    std::string token;
-    char  c;
+    std::string  token;
 
-    while ( ! buf.eof() && ::isspace(buf.peek()) )
-        buf.get();
+    SkipSpace(buf);
 
-    while ( ! buf.eof() && ! this->IsSeparator(buf) )
-    {
-        c = buf.get();
-        if ( ::isspace(c) )
-            continue;
-        token.push_back(c);
-    }
+    while ( IsAlpha(buf.peek()) )
+        token.push_back(static_cast<char>(buf.get()));
 
     if ( item.getType() == JSON_NULL && token.compare("null") == 0 )
         return true;
@@ -574,39 +827,9 @@ JSON::parseLiteral ( std::istream & buf, JsonType & item )
 bool
 JSON::parseAssign ( std::istream & buf )
 {
-    char  c;
+    SkipSpace(buf);
 
-    while ( ! buf.eof() && ::isspace(buf.peek()) )
-        buf.get();
-
-    c = buf.get();
-
-    if ( c == TOKEN_NAME_SEPARATOR )
-        return true;
-
-    this->setError(buf);
-
-    return false;
-}
-
-
-/**  Method for parsing the field or value operator from
-  *  the given input stream.
- **/
-bool
-JSON::parseSeparator ( std::istream & buf )
-{
-    char  c;
-
-    while ( ! buf.eof() && (::isspace(buf.peek()) || buf.peek() == '\n') )
-        buf.get();
-
-    if ( (c = buf.peek()) == TOKEN_VALUE_SEPARATOR ) {
-        buf.get();
-        return true;
-    }
-
-    if ( c == TOKEN_ARRAY_END || c == TOKEN_OBJECT_END )
+    if ( buf.get() == TOKEN_NAME_SEPARATOR )
         return true;
 
     this->setError(buf);
@@ -621,7 +844,7 @@ JSON::parseSeparator ( std::istream & buf )
 bool
 JSON::IsSeparator ( std::istream & buf )
 {
-    char c = buf.peek();
+    std::istream::int_type c = buf.peek();
 
     if ( c == TOKEN_VALUE_SEPARATOR || c == TOKEN_ARRAY_END || c == TOKEN_OBJECT_END )
         return true;
@@ -636,15 +859,12 @@ JSON::IsSeparator ( std::istream & buf )
 json_t
 JSON::ParseValueType ( std::istream & buf )
 {
-    json_t t;
-    char   c;
+    json_t  t;
 
-    while ( ! buf.eof() && ::isspace(buf.peek()) )
-        buf.get();
+    SkipSpace(buf);
 
-    c = buf.peek();
-
-    switch ( c ) {
+    switch ( buf.peek() )
+    {
         case TOKEN_ARRAY_BEGIN:
             t = JSON_ARRAY;
             break;
@@ -684,26 +904,53 @@ JSON::ParseValueType ( std::istream & buf )
 
 
 /** Sets the error string, recording the position within the stream
-  * where the parse error occurred.
+  * where the parse error occurred along with the surrounding text.
+  * The stream position and state flags are restored afterwards, so
+  * the caller's stream is left at the point of the error.
  **/
 void
 JSON::setError ( std::istream & buf )
 {
-    std::ios::pos_type pos;
+    const std::streamoff    back  = 5;
+    std::ios::iostate       state = buf.rdstate();
+    std::ios::pos_type      pos, start;
+    std::istream::int_type  c;
+    std::streamoff          len;
 
-    _errpos  = buf.tellg();
-    pos      = 5;
+    _errpos = 0;
     _errstr.clear();
 
-    if ( _errpos < pos )
-        buf.seekg(0);
-    else
-        buf.seekg(_errpos - pos);
+    // a read at EOF leaves eof/fail set, which makes tellg() fail
+    buf.clear();
+    pos = buf.tellg();
 
-    while ( ! buf.eof() && buf.tellg() < (_errpos + _errlen) )
-        _errstr.push_back(buf.get());
+    if ( pos == std::ios::pos_type(-1) ) {  // non-seekable stream
+        buf.setstate(state);
+        return;
+    }
 
-    return;
+    _errpos = pos;
+    start   = ( pos < std::ios::pos_type(back) ) ? std::ios::pos_type(0) : pos - back;
+    len     = (pos - start) + static_cast<std::streamoff>(_errlen);
+
+    buf.seekg(start);
+
+    while ( static_cast<std::streamoff>(_errstr.size()) < len
+            && (c = buf.get()) != JSON_EOF )
+        _errstr.push_back(static_cast<char>(c));
+
+    buf.clear();
+    buf.seekg(pos);
+    buf.setstate(state);
+}
+
+
+/** Resets the error state prior to a new parse */
+void
+JSON::resetError()
+{
+    _errpos = 0;
+    _errstr.clear();
 }
 
 
@@ -745,8 +992,11 @@ JSON::TypeToString ( json_t t )
             name.assign("JSON String");
             break;
         case JSON_BOOLEAN:
+            name.assign("JSON Boolean");
+            break;
         case JSON_NULL:
-            name.assign("JSON Literal");
+            name.assign("JSON Null");
+            break;
         default:
             break;
     }
@@ -763,29 +1013,10 @@ JSON::TypeToString ( json_t t )
 std::string
 JSON::ToString ( const JsonType * item, bool asJson )
 {
-    json_t  t = item->getType();
-    std::string str = "";
+    if ( item == nullptr )
+        return std::string("null");
 
-    if ( t == JSON_OBJECT ) {
-        const JsonObject * obj = (const JsonObject*) item;
-        str = obj->toString();
-    } else if ( t == JSON_ARRAY ) {
-        const JsonArray  * ary = (const JsonArray*) item;
-        str = ary->toString();
-    } else if ( t == JSON_NUMBER ) {
-        const JsonNumber * num = (const JsonNumber*) item;
-        str = num->toString();
-    } else if ( t == JSON_STRING ) {
-        const JsonString * jstr = (const JsonString*) item;
-        str = jstr->toString(asJson);
-    } else if ( t == JSON_BOOLEAN ) {
-        const JsonBoolean * jb = (const JsonBoolean*) item;
-        str = jb->toString();
-    } else if ( t == JSON_NULL ) {
-        str = item->toString();
-    }
-
-    return str;
+    return item->toString(asJson);
 }
 
 

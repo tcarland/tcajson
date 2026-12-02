@@ -37,8 +37,15 @@
 namespace tcajson {
 
 
-#define TCAJSON_VERSION    "v2.6.1"
+#define TCAJSON_VERSION    "v2.7.0"
 #define TCAJSON_ERRSTRLEN   48
+
+/** Default maximum nesting depth of objects and arrays accepted by
+  * the parser. The root object counts as depth 1.
+ **/
+#ifndef TCAJSON_MAXDEPTH
+#define TCAJSON_MAXDEPTH    200
+#endif
 
 
 /* std::ostream support */
@@ -51,15 +58,20 @@ std::ostream& operator<< ( std::ostream & strm, const JsonString  & str );
 
 
 /** The JSON class is the primary interface for parsing JSON documents
-  * into JsonItems via strings or streams.
+  * into JsonItems via strings or streams. Per RFC 4627, a document is
+  * either an object or an array. getRootType() reports which was
+  * parsed, with the result available via getJSON() or getArray().
  **/
 class JSON {
 
   public:
 
-    JSON  ( const std::string & str = "" ) noexcept(false);
-    JSON  ( std::istream      & buf );
+    JSON  ( const std::string & str = "",
+            size_t              maxdepth = TCAJSON_MAXDEPTH ) noexcept(false);
+    JSON  ( std::istream      & buf,
+            size_t              maxdepth = TCAJSON_MAXDEPTH ) noexcept(false);
     JSON  ( const JsonObject  & jobj );
+    JSON  ( const JsonArray   & jary );
     JSON  ( const JSON        & json );
 
     ~JSON();
@@ -75,8 +87,22 @@ class JSON {
     JsonObject&  getJSON() { return this->_root; }
     JsonObject&  json()    { return this->getJSON(); }
 
+    /** Return the underlying JsonArray for a document with an array root */
+    JsonArray&   getArray() { return this->_rootary; }
+
+    /** Returns the root type of the document, JSON_OBJECT or JSON_ARRAY */
+    json_t       getRootType() const { return this->_roottype; }
+
     size_t       getErrorPos() const;
     std::string  getErrorStr() const;
+
+    /** Sets the maximum nesting depth of objects and arrays accepted
+      * when parsing, where the root object is depth 1. Documents that
+      * exceed the limit fail to parse. This bounds parser recursion
+      * (and stack usage) for untrusted input.
+     **/
+    void         setMaxDepth ( size_t depth ) { this->_maxdepth = depth; }
+    size_t       getMaxDepth() const          { return this->_maxdepth; }
 
   public:
 
@@ -99,6 +125,9 @@ class JSON {
 
   private:
 
+    bool       parseDocument ( std::istream & buf, bool clear );
+    JsonType*  parseValue    ( std::istream & buf );
+
     bool   parseString    ( std::istream & buf, JsonString  & str );
     bool   parseArray     ( std::istream & buf, JsonArray   & ary );
     bool   parseObject    ( std::istream & buf, JsonObject  & obj );
@@ -107,9 +136,9 @@ class JSON {
     bool   parseLiteral   ( std::istream & buf, JsonType    & item );
 
     bool   parseAssign    ( std::istream & buf );
-    bool   parseSeparator ( std::istream & buf );
 
     void   setError       ( std::istream & buf );
+    void   resetError();
 
     static
     json_t ParseValueType ( std::istream & buf );
@@ -117,9 +146,13 @@ class JSON {
   private:
 
     JsonObject          _root;
+    JsonArray           _rootary;
+    json_t              _roottype;
     std::ios::pos_type  _errpos;
     std::ios::pos_type  _errlen;
     std::string         _errstr;
+    size_t              _maxdepth;
+    size_t              _depth;
 };
 
 } // namespace

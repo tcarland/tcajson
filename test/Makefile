@@ -7,11 +7,13 @@ endif
 # custom lib/includes
 INCLUDES=	-I../include
 LFLAGS=		-L../lib
-LIBS=		-ltcajson
+# libtcajson.a is linked as a prerequisite ($^) of each test binary
+LIBS=
 CXXFLAGS=	-std=c++11
 
-BIN=		jsontest jsoncreate
-OBJS=		jsontest.o jsoncreate.o
+BIN=		jsontest jsoncreate jsonregress
+OBJS=		jsontest.o jsoncreate.o jsonregress.o
+TCAJSON_LIB=	../lib/libtcajson.a
 
 ALL_OBJS=	$(OBJS) 
 ALL_BINS=	$(BIN)
@@ -24,14 +26,29 @@ endif
 include $(TCAMAKE_HOME)/tcamake_include
 
 
-all: jsontest jsoncreate
+all: jsontest jsoncreate jsonregress
 
-jsontest: jsontest.o
+# relink the tests whenever the library is rebuilt
+jsontest: jsontest.o $(TCAJSON_LIB)
 	$(make-cxxbin-rule)
 	@echo
 
-jsoncreate: jsoncreate.o
+jsoncreate: jsoncreate.o $(TCAJSON_LIB)
 	$(make-cxxbin-rule)
+	@echo
+
+jsonregress: jsonregress.o $(TCAJSON_LIB)
+	$(make-cxxbin-rule)
+	@echo
+
+# build and run all tests, stopping at the first failure
+.PHONY: test
+test: all
+	./jsontest
+	@echo
+	./jsoncreate
+	@echo
+	./jsonregress
 	@echo
 
 clean:

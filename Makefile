@@ -34,14 +34,14 @@ all: lib
 
 lib: arlib
 arlib: lib/libtcajson.a
-solib: libtcajson.so.2.6.1
+solib: libtcajson.so.2.7.0
 
 lib/libtcajson.a: $(OBJS)
 	( $(MKDIR) lib )
 	$(make-lib-rule)
 	@echo
 
-libtcajson.so.2.6.1: $(OBJS)
+libtcajson.so.2.7.0: $(OBJS)
 	( $(MKDIR) lib )
 	( $(RM) lib/$@ lib/libtcajson.so )
 	$(make-so-rule)
@@ -49,8 +49,8 @@ libtcajson.so.2.6.1: $(OBJS)
 	@echo
 
 .PHONY: test
-test:
-	( cd test; make all )
+test: arlib
+	( cd test; $(MAKE) test )
 	@echo
 
 documentation:

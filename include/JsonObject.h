@@ -54,10 +54,13 @@ class JsonObject : public JsonType {
 
     virtual ~JsonObject();
 
+    virtual JsonType* clone() const;
+
     JsonObject&     operator=  ( const JsonObject  & obj );
     JsonType*       operator[] ( const std::string & key );
     const JsonType* operator[] ( const std::string & key ) const;
 
+    /* insert() takes ownership of item, deleting it if the key exists */
     pairI           insert ( const std::string & key, JsonType * item )
                       noexcept(false);
 
@@ -67,6 +70,7 @@ class JsonObject : public JsonType {
     const_iterator  begin() const { return _items.begin(); }
     const_iterator  end()   const { return _items.end(); }
 
+    /* erase() deletes the erased item(s) */
     iterator        erase  ( iterator at );
     iterator        erase  ( iterator first, iterator last );
     size_type       erase  ( const std::string & key );
