@@ -1,4 +1,4 @@
-FROM ghcr.io/tcarland/tcanetpp:v1.7.2
+FROM ghcr.io/tcarland/tcanetpp:v1.7.3
 
 ENV TCAMAKE_PROJECT=/opt
 ENV TCAMAKE_HOME=/opt/tcamake

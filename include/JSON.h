@@ -37,7 +37,7 @@
 namespace tcajson {
 
 
-#define TCAJSON_VERSION    "v2.7.0"
+#define TCAJSON_VERSION    "v2.7.1"
 #define TCAJSON_ERRSTRLEN   48
 
 /** Default maximum nesting depth of objects and arrays accepted by
