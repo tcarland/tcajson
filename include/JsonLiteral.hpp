@@ -24,8 +24,10 @@
 #ifndef _TCAJSON_JSONLITERAL_HPP_
 #define _TCAJSON_JSONLITERAL_HPP_
 
+#include <cstdint>
 #include <locale>
 #include <sstream>
+#include <string>
 
 #include "JsonType.hpp"
 
@@ -193,23 +195,101 @@ class JsonString : public JsonLiteral<std::string> {
 };
 
 
-/**  The JsonNumber class represents a number as a double. We use a double as
-  *  a catch all type that can support any number format, though
-  *  specializations for JsonInteger and JsonLong allow for more specific types.
+/** An exact decimal value: (negative ? -1 : 1) * digits * 10^(-scale).
+  * 'digits' holds the unscaled value with no leading zeros ("0" for zero)
+  * and 'scale' is never negative, so the layout maps directly onto SQL
+  * DECIMAL(precision, scale) types.
  **/
-class JsonNumber : public JsonLiteral<double> {
+struct JsonDecimal {
+    bool         negative;
+    std::string  digits;
+    int          scale;
+
+    JsonDecimal() : negative(false), digits("0"), scale(0) {}
+
+    /** The number of digits in the unscaled value (SQL precision). */
+    size_t  precision() const { return digits.size(); }
+};
+
+
+/**  The JsonNumber class represents any JSON number without loss of
+  *  precision. A JSON number is decimal text of unbounded size, so the
+  *  validated text is the source of truth and is emitted verbatim by
+  *  toString(). Typed accessors convert on demand and return false rather
+  *  than silently rounding or truncating:
+  *
+  *    asInt64() / asUInt64()  exact integers (BIGINT), fails on overflow
+  *                            or a non-zero fractional part
+  *    decimal()               exact unscaled digits and scale (DECIMAL)
+  *    asDouble()              explicitly lossy conversion
+  *
+  *  Numbers constructed from integers are exact. Numbers constructed from
+  *  a double use its shortest round-trip text.
+ **/
+class JsonNumber : public JsonType {
   public:
-    JsonNumber ( double val = 0.0, json_t t = JSON_NUMBER )
-        : JsonLiteral<double>(val, t)
-    {}
+    JsonNumber ( double val = 0.0, json_t t = JSON_NUMBER );
+    JsonNumber ( int                 val, json_t t = JSON_NUMBER );
+    JsonNumber ( unsigned int        val, json_t t = JSON_NUMBER );
+    JsonNumber ( long                val, json_t t = JSON_NUMBER );
+    JsonNumber ( unsigned long       val, json_t t = JSON_NUMBER );
+    JsonNumber ( long long           val, json_t t = JSON_NUMBER );
+    JsonNumber ( unsigned long long  val, json_t t = JSON_NUMBER );
+
+    /** Constructs a number from decimal text, which must be a valid JSON
+      * number. Throws std::invalid_argument otherwise. The text is kept
+      * exactly as given.
+     **/
+    explicit JsonNumber ( const std::string & text );
+
     virtual ~JsonNumber() {}
 
     virtual JsonType*    clone() const { return new JsonNumber(*this); }
 
-    /** Returns the shortest representation that round-trips to
-      * the same double. Non-finite values are written as null.
+    /** Replaces the value with the given JSON number text. Returns false
+      * (leaving the number unchanged) if the text is not a valid JSON
+      * number.
      **/
+    bool  setText ( const std::string & text );
+
+    /** The exact decimal text of the number. */
+    const std::string&  text() const { return _text; }
+
+    /** Exact conversion to a signed 64-bit integer. Returns false if the
+      * value has a non-zero fractional part or is out of range. Forms
+      * such as "1.0" and "1e3" are integral and convert exactly.
+     **/
+    bool  asInt64  ( int64_t  & out ) const;
+
+    /** Exact conversion to an unsigned 64-bit integer. */
+    bool  asUInt64 ( uint64_t & out ) const;
+
+    /** Exact conversion to digits and scale. The scale is the number of
+      * fractional digits as written ("1.50" is 150 scale 2); a negative
+      * scale such as "1e3" is expanded to 1000 scale 0. Returns false if
+      * the expansion would be unreasonably large.
+     **/
+    bool  decimal ( JsonDecimal & out ) const;
+
+    /** Nearest double. This conversion may lose precision. Returns false
+      * only if the value is not representable as a finite double.
+     **/
+    bool  asDouble ( double & out ) const;
+
+    /** Convenience lossy read: the nearest double, or 0.0 when it is not
+      * representable. Prefer the exact accessors above.
+     **/
+    double  value() const;
+
+    /** Numeric equality: "1.0", "1" and "1e0" compare equal. */
+    bool  operator== ( const JsonNumber & rhs ) const;
+    bool  operator!= ( const JsonNumber & rhs ) const { return ! (*this == rhs); }
+
+    /** Returns the exact number text, or null for a null number. */
     virtual std::string  toString ( bool asJson = true ) const;
+
+  private:
+    std::string  _text;
 };
 
 

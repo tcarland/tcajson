@@ -47,7 +47,13 @@ The library consists of the following classes:
   Object types.
 
 - **JsonLiteral** - Provides a base implementation for our various literals:
-  *JsonInteger, JsonLong, JsonNumber, JsonBoolean and JsonString*.
+  *JsonInteger, JsonLong, JsonBoolean and JsonString*.
+
+- **JsonNumber** - A lossless JSON number. The exact decimal text is kept and
+  emitted verbatim by `toString()`. Typed accessors convert on demand and
+  return false instead of rounding: `asInt64()` / `asUInt64()` (BIGINT),
+  `decimal()` (unscaled digits and scale, for DECIMAL) and the explicitly
+  lossy `asDouble()`.
 
 - **JsonArray** - A one-dimensional array of *JsonType*'s.
 

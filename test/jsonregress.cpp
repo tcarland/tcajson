@@ -236,7 +236,7 @@ testNumbers()
     CHECK( static_cast<JsonNumber*>(j.json()["pi"])->value() == 3.141592653589793 );
     CHECK( static_cast<JsonNumber*>(j.json()["neg"])->value() == -50.0 );
     CHECK( j.json().toString()
-           == "{ \"big\" : 12995200000, \"neg\" : -50, \"pi\" : 3.141592653589793 }" );
+           == "{ \"big\" : 12995200000, \"neg\" : -0.5E+2, \"pi\" : 3.141592653589793 }" );
 
     CHECK( ! parses("{\"a\":1-2e}") );
     CHECK( ! parses("{\"a\":01}") );
@@ -467,9 +467,16 @@ testNumberRange()
 {
     JSON j;
 
-    CHECK( ! parses("{\"a\":1e400}") );
-    CHECK( ! parses("{\"a\":-1e400}") );
-    CHECK( ! parses("[1e309]") );
+    // out of double range is still a valid, exactly preserved number
+    CHECK( parses("{\"a\":1e400}") );
+    CHECK( parses("[1e309]") );
+    CHECK( j.parse("[-1e400]") );
+    {
+        JsonNumber * n = static_cast<JsonNumber*>(j.getArray()[0]);
+        double       d = 0.0;
+        CHECK( n->toString() == "-1e400" );
+        CHECK( ! n->asDouble(d) );
+    }
     CHECK( j.parse("{\"a\":1e-400}") );         // underflow is not an error
     CHECK( static_cast<JsonNumber*>(j.json()["a"])->value() == 0.0 );
     CHECK( j.parse("{\"a\":1.7976931348623157e308}") );
@@ -485,6 +492,78 @@ testNumberRange()
     CHECK( JsonLong(-9876543210L).toString() == "-9876543210" );
 
     std::locale::global(prev);
+}
+
+
+static void
+testNumberPrecision()
+{
+    JSON j;
+
+    CHECK( j.parse("{\"a\":9223372036854775807,\"b\":-9223372036854775808,"
+                   "\"c\":18446744073709551615,\"d\":9223372036854775808,"
+                   "\"e\":12345678901234567890.123456789012345678}") );
+
+    // output round-trips exactly
+    CHECK( j.json().toString() ==
+           "{ \"a\" : 9223372036854775807, \"b\" : -9223372036854775808, "
+           "\"c\" : 18446744073709551615, \"d\" : 9223372036854775808, "
+           "\"e\" : 12345678901234567890.123456789012345678 }" );
+
+    int64_t   i = 0;
+    uint64_t  u = 0;
+    JsonNumber * a = static_cast<JsonNumber*>(j.json()["a"]);
+    JsonNumber * b = static_cast<JsonNumber*>(j.json()["b"]);
+    JsonNumber * c = static_cast<JsonNumber*>(j.json()["c"]);
+    JsonNumber * d = static_cast<JsonNumber*>(j.json()["d"]);
+    JsonNumber * e = static_cast<JsonNumber*>(j.json()["e"]);
+
+    CHECK( a->asInt64(i) && i == INT64_MAX );
+    CHECK( b->asInt64(i) && i == INT64_MIN );
+    CHECK( ! c->asInt64(i) );
+    CHECK( c->asUInt64(u) && u == UINT64_MAX );
+    CHECK( ! d->asInt64(i) );
+    CHECK( d->asUInt64(u) && u == 9223372036854775808ULL );
+    CHECK( ! b->asUInt64(u) );
+    CHECK( ! e->asInt64(i) );
+
+    // integral forms convert exactly, fractions do not
+    CHECK( JsonNumber(std::string("1e3")).asInt64(i) && i == 1000 );
+    CHECK( JsonNumber(std::string("2.50e1")).asInt64(i) && i == 25 );
+    CHECK( JsonNumber(std::string("-0")).asUInt64(u) && u == 0 );
+    CHECK( ! JsonNumber(std::string("1.5")).asInt64(i) );
+    CHECK( ! JsonNumber(std::string("1e30")).asInt64(i) );
+    CHECK( JsonNumber(5000000000LL).asInt64(i) && i == 5000000000LL );
+
+    // decimal digits and scale
+    JsonDecimal  dec;
+    CHECK( e->decimal(dec) );
+    CHECK( ! dec.negative && dec.digits == "12345678901234567890123456789012345678" );
+    CHECK( dec.scale == 18 && dec.precision() == 38 );
+
+    CHECK( JsonNumber(std::string("-0.0050")).decimal(dec) );
+    CHECK( dec.negative && dec.digits == "50" && dec.scale == 4 );
+    CHECK( JsonNumber(std::string("1.5e3")).decimal(dec) );
+    CHECK( dec.digits == "1500" && dec.scale == 0 );
+    CHECK( JsonNumber(std::string("1.5e-3")).decimal(dec) );
+    CHECK( dec.digits == "15" && dec.scale == 4 );
+    CHECK( ! JsonNumber(std::string("1e999999")).decimal(dec) );
+
+    // numeric equality and validation
+    CHECK( JsonNumber(std::string("1.50")) == JsonNumber(std::string("15e-1")) );
+    CHECK( JsonNumber(std::string("0.0")) == JsonNumber(std::string("-0")) );
+    CHECK( JsonNumber(std::string("1")) != JsonNumber(std::string("-1")) );
+    CHECK( JsonNumber(1.5).toString() == "1.5" );
+
+    JsonNumber n;
+    CHECK( ! n.setText("01") );
+    CHECK( ! n.setText("1.") );
+    CHECK( ! n.setText("") );
+    CHECK( n.setText("-1.5E+10") && n.toString() == "-1.5E+10" );
+
+    JsonType * cl = e->clone();
+    CHECK( cl->toString() == e->toString() );
+    delete cl;
 }
 
 
@@ -593,6 +672,7 @@ int main()
     testDocumentRoot();
     testSurroundingText();
     testNumberRange();
+    testNumberPrecision();
     testInsertOwnership();
     testStreamState();
     testTypeNames();
