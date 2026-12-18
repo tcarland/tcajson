@@ -24,6 +24,7 @@
 #define _TCAJSON_JSON_CPP_
 
 #include <charconv>
+#include <climits>
 #include <cmath>
 #include <locale>
 #include <stdexcept>
@@ -212,22 +213,384 @@ operator<< ( std::ostream & strm, const JsonString & str )
 
 // ------------------------------------------------------------------------- //
 
-/** Converts the number to the shortest string that round-trips to
-  * the same double value. JSON has no representation for NaN or
-  * Infinity, so non-finite values are written as null.
+namespace {
+
+/** Limit on zero padding when expanding a negative scale (1e3 -> 1000). */
+const size_t  MAX_DECIMAL_DIGITS = 4096;
+
+/** Exponents are clamped to this magnitude while parsing. */
+const long long  MAX_EXPONENT = 1000000000LL;
+
+
+/** Validates text against the RFC 8259 number grammar:
+  * -? ( 0 | [1-9][0-9]* ) ( . [0-9]+ )? ( [eE] [+-]? [0-9]+ )?
  **/
+bool
+IsValidNumber ( const std::string & s )
+{
+    size_t  i = 0;
+    size_t  n = s.size();
+
+    if ( i < n && s[i] == '-' )
+        ++i;
+
+    if ( i < n && s[i] == '0' ) {
+        ++i;
+    } else if ( i < n && s[i] >= '1' && s[i] <= '9' ) {
+        while ( i < n && IsDigit(s[i]) )
+            ++i;
+    } else {
+        return false;
+    }
+
+    if ( i < n && s[i] == '.' ) {
+        ++i;
+        if ( i >= n || ! IsDigit(s[i]) )
+            return false;
+        while ( i < n && IsDigit(s[i]) )
+            ++i;
+    }
+
+    if ( i < n && ( s[i] == 'e' || s[i] == 'E' ) ) {
+        ++i;
+        if ( i < n && ( s[i] == '+' || s[i] == '-' ) )
+            ++i;
+        if ( i >= n || ! IsDigit(s[i]) )
+            return false;
+        while ( i < n && IsDigit(s[i]) )
+            ++i;
+    }
+
+    return ( i == n );
+}
+
+
+/** Splits validated number text into sign, unscaled digits (no leading
+  * zeros, "0" for zero) and a signed scale where the value is
+  * digits * 10^-scale.
+ **/
+void
+SplitNumber ( const std::string & s, bool & neg, std::string & digits, long long & scale )
+{
+    size_t       i = 0;
+    size_t       n = s.size();
+    size_t       fraclen = 0;
+    long long    exp = 0;
+    bool         expneg = false;
+
+    neg = false;
+    digits.clear();
+
+    if ( s[i] == '-' ) {
+        neg = true;
+        ++i;
+    }
+
+    for ( ; i < n && IsDigit(s[i]); ++i )
+        digits.push_back(s[i]);
+
+    if ( i < n && s[i] == '.' ) {
+        for ( ++i; i < n && IsDigit(s[i]); ++i, ++fraclen )
+            digits.push_back(s[i]);
+    }
+
+    if ( i < n && ( s[i] == 'e' || s[i] == 'E' ) )
+    {
+        ++i;
+        if ( s[i] == '+' || s[i] == '-' ) {
+            expneg = ( s[i] == '-' );
+            ++i;
+        }
+        for ( ; i < n; ++i ) {
+            if ( exp < MAX_EXPONENT )
+                exp = exp * 10 + ( s[i] - '0' );
+        }
+        if ( exp > MAX_EXPONENT )
+            exp = MAX_EXPONENT;
+        if ( expneg )
+            exp = -exp;
+    }
+
+    size_t  first = digits.find_first_not_of('0');
+
+    if ( first == std::string::npos )
+        digits.assign("0");
+    else
+        digits.erase(0, first);
+
+    scale = static_cast<long long>(fraclen) - exp;
+}
+
+
+/** Reduces the number to an exact non-negative integer magnitude.
+  * Fails if it is fractional or does not fit in 64 bits.
+ **/
+bool
+IntegerMagnitude ( const std::string & text, bool & neg, uint64_t & mag )
+{
+    std::string  digits;
+    long long    scale = 0;
+
+    SplitNumber(text, neg, digits, scale);
+
+    if ( digits == "0" ) {
+        mag = 0;
+        return true;
+    }
+
+    while ( scale > 0 && digits.size() > 1 && digits[digits.size() - 1] == '0' ) {
+        digits.erase(digits.size() - 1);
+        --scale;
+    }
+
+    if ( scale > 0 )
+        return false;
+
+    if ( scale < 0 ) {
+        if ( -scale > 20 || digits.size() + static_cast<size_t>(-scale) > 20 )
+            return false;
+        digits.append(static_cast<size_t>(-scale), '0');
+    }
+
+    const uint64_t  maxv = UINT64_MAX;
+    uint64_t        v = 0;
+
+    for ( size_t i = 0; i < digits.size(); ++i )
+    {
+        uint64_t  d = static_cast<uint64_t>(digits[i] - '0');
+        if ( v > ( maxv - d ) / 10 )
+            return false;
+        v = v * 10 + d;
+    }
+
+    mag = v;
+
+    return true;
+}
+
+
+template <typename T>
+std::string
+IntegerText ( T val )
+{
+    return std::to_string(val);
+}
+
+} // anonymous
+
+
+JsonNumber::JsonNumber ( double val, json_t t )
+    : JsonType(t),
+      _text("0")
+{
+    if ( ! std::isfinite(val) ) {
+        // JSON has no representation for NaN or Infinity
+        _type = JSON_NULL;
+        return;
+    }
+
+    char  nstr[32];
+    std::to_chars_result  res = std::to_chars(nstr, nstr + sizeof(nstr), val);
+
+    _text.assign(nstr, res.ptr);
+}
+
+JsonNumber::JsonNumber ( int val, json_t t )
+    : JsonType(t), _text(IntegerText(val))
+{}
+
+JsonNumber::JsonNumber ( unsigned int val, json_t t )
+    : JsonType(t), _text(IntegerText(val))
+{}
+
+JsonNumber::JsonNumber ( long val, json_t t )
+    : JsonType(t), _text(IntegerText(val))
+{}
+
+JsonNumber::JsonNumber ( unsigned long val, json_t t )
+    : JsonType(t), _text(IntegerText(val))
+{}
+
+JsonNumber::JsonNumber ( long long val, json_t t )
+    : JsonType(t), _text(IntegerText(val))
+{}
+
+JsonNumber::JsonNumber ( unsigned long long val, json_t t )
+    : JsonType(t), _text(IntegerText(val))
+{}
+
+JsonNumber::JsonNumber ( const std::string & text )
+    : JsonType(JSON_NUMBER),
+      _text("0")
+{
+    if ( ! this->setText(text) )
+        throw std::invalid_argument("invalid JSON number: " + text);
+}
+
+
+bool
+JsonNumber::setText ( const std::string & text )
+{
+    if ( ! IsValidNumber(text) )
+        return false;
+
+    _text = text;
+    _type = JSON_NUMBER;
+
+    return true;
+}
+
+
+bool
+JsonNumber::asUInt64 ( uint64_t & out ) const
+{
+    bool      neg = false;
+    uint64_t  mag = 0;
+
+    if ( this->getType() != JSON_NUMBER || ! IntegerMagnitude(_text, neg, mag) )
+        return false;
+    if ( neg && mag != 0 )
+        return false;
+
+    out = mag;
+
+    return true;
+}
+
+
+bool
+JsonNumber::asInt64 ( int64_t & out ) const
+{
+    const uint64_t  limit = static_cast<uint64_t>(INT64_MAX);
+    bool            neg = false;
+    uint64_t        mag = 0;
+
+    if ( this->getType() != JSON_NUMBER || ! IntegerMagnitude(_text, neg, mag) )
+        return false;
+
+    if ( neg ) {
+        if ( mag > limit + 1 )
+            return false;
+        out = ( mag == limit + 1 ) ? INT64_MIN : -static_cast<int64_t>(mag);
+    } else {
+        if ( mag > limit )
+            return false;
+        out = static_cast<int64_t>(mag);
+    }
+
+    return true;
+}
+
+
+bool
+JsonNumber::decimal ( JsonDecimal & out ) const
+{
+    bool         neg = false;
+    std::string  digits;
+    long long    scale = 0;
+
+    if ( this->getType() != JSON_NUMBER )
+        return false;
+
+    SplitNumber(_text, neg, digits, scale);
+
+    if ( digits == "0" ) {
+        // zero keeps its written scale where it is representable
+        if ( scale < 0 )
+            scale = 0;
+    } else if ( scale < 0 ) {
+        if ( -scale > static_cast<long long>(MAX_DECIMAL_DIGITS) ||
+             digits.size() + static_cast<size_t>(-scale) > MAX_DECIMAL_DIGITS )
+            return false;
+        digits.append(static_cast<size_t>(-scale), '0');
+        scale = 0;
+    }
+
+    if ( scale > INT_MAX )
+        return false;
+
+    out.negative = neg;
+    out.digits   = digits;
+    out.scale    = static_cast<int>(scale);
+
+    return true;
+}
+
+
+bool
+JsonNumber::asDouble ( double & out ) const
+{
+    if ( this->getType() != JSON_NUMBER )
+        return false;
+
+    // convert with the classic locale, independent of the global locale
+    std::istringstream  nstrm(_text);
+    double              val = 0.0;
+
+    nstrm.imbue(std::locale::classic());
+    nstrm >> val;
+
+    if ( nstrm.fail() || ! std::isfinite(val) )
+        return false;
+
+    out = val;
+
+    return true;
+}
+
+
+double
+JsonNumber::value() const
+{
+    double  val = 0.0;
+
+    if ( ! this->asDouble(val) )
+        return 0.0;
+
+    return val;
+}
+
+
+bool
+JsonNumber::operator== ( const JsonNumber & rhs ) const
+{
+    if ( this->getType() != rhs.getType() )
+        return false;
+    if ( this->getType() != JSON_NUMBER )
+        return true;
+
+    bool         lneg, rneg;
+    std::string  ldig, rdig;
+    long long    lscale, rscale;
+
+    SplitNumber(_text, lneg, ldig, lscale);
+    SplitNumber(rhs._text, rneg, rdig, rscale);
+
+    if ( ldig == "0" && rdig == "0" )
+        return true;
+
+    // normalize away trailing zeros so 1.50 == 1.5 == 15e-1
+    while ( ldig.size() > 1 && ldig[ldig.size() - 1] == '0' ) {
+        ldig.erase(ldig.size() - 1);
+        --lscale;
+    }
+    while ( rdig.size() > 1 && rdig[rdig.size() - 1] == '0' ) {
+        rdig.erase(rdig.size() - 1);
+        --rscale;
+    }
+
+    return ( lneg == rneg && lscale == rscale && ldig == rdig );
+}
+
+
+/** Returns the exact number text. */
 std::string
 JsonNumber::toString ( bool /* asJson */ ) const
 {
-    char    nstr[32];
-    double  val = this->value();
-
-    if ( this->getType() == JSON_NULL || ! std::isfinite(val) )
+    if ( this->getType() == JSON_NULL )
         return std::string("null");
 
-    std::to_chars_result res = std::to_chars(nstr, nstr + sizeof(nstr), val);
-
-    return std::string(nstr, res.ptr);
+    return _text;
 }
 
 // ------------------------------------------------------------------------- //
@@ -754,19 +1117,11 @@ JSON::parseNumber ( std::istream & buf, JsonNumber & num )
             numstr.push_back(static_cast<char>(buf.get()));
     }
 
-    // convert with the classic locale, independent of the global locale
-    std::istringstream  nstrm(numstr);
-    double              val = 0.0;
-
-    nstrm.imbue(std::locale::classic());
-    nstrm >> val;
-
-    if ( nstrm.fail() || ! std::isfinite(val) ) {
-        this->setError(buf);  // out of range for a double
+    // the exact text is kept; no conversion (and no precision loss) here
+    if ( ! num.setText(numstr) ) {
+        this->setError(buf);
         return false;
     }
-
-    num = JsonNumber(val, JSON_NUMBER);
 
     return true;
 }
