@@ -1,7 +1,7 @@
 /**
   * @file JSON.h
   *
-  * Copyright (c) 2008-2026 Timothy Charlton Arland <tcarland@gmail.com>
+  * Copyright (c) 2008-2027 Timothy Charlton Arland <tcarland@gmail.com>
   *
   * @section LICENSE
   *
@@ -37,7 +37,7 @@
 namespace tcajson {
 
 
-#define TCAJSON_VERSION    "v2.8.1"
+#define TCAJSON_VERSION    "v2.8.2"
 #define TCAJSON_ERRSTRLEN   48
 
 /** Default maximum nesting depth of objects and arrays accepted by
